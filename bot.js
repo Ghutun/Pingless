@@ -5,9 +5,8 @@ const PORT = process.env.PORT || 10000;
 // Comma-separated panel URLs of every server to keep alive. Servers that no longer exist are dropped
 // automatically and the account's server list is searched, so new/recreated servers get picked up too.
 const SERVER_URLS = (process.env.PINGLESS_SERVER_URLS || process.env.PINGLESS_SERVER_URL ||
-  'https://dash.pingless.org/server/manage?id=d3b24764&numeric=7703&mode=server,' +
-  'https://dash.pingless.org/server/manage?id=29e3730f&numeric=12595&mode=server,' +
-  'https://dash.pingless.org/server/manage?id=959c6da6&mode=server')  // LA PEACE
+  'https://dash.pingless.org/server/manage?id=959c6da6&mode=server,' +        // LA PEACE
+  'https://dash.pingless.org/server/manage?id=29e3730f&numeric=12595&mode=server')  // bot server
   .split(',').map(u => u.trim()).filter(Boolean);
 const idOf = (u) => (u.match(/[?&]id=([\w-]+)/) || [])[1] || u;
 const SID = process.env.PINGLESS_SID;           // REQUIRED (set as env var, never hardcode)
@@ -620,6 +619,17 @@ async function findRenewButton(page) {
   return el || null;
 }
 
+async function dismissCookieBanner(page) {
+  for (const sel of ['button:has-text("Reject optional")', 'button:has-text("Accept all")']) {
+    const b = page.locator(sel).first();
+    if (await b.isVisible().catch(() => false)) {
+      await b.click().catch(() => {});
+      await page.waitForTimeout(500);
+      return;
+    }
+  }
+}
+
 // isEnabled() only understands real <button disabled>; many UIs fake it with aria-disabled / a class
 async function isReallyEnabled(btn) {
   if (!(await btn.isEnabled().catch(() => false))) return false;
@@ -639,7 +649,8 @@ async function listButtons(page) {
       .map(b => {
         const t = (b.innerText || '').trim().replace(/\s+/g, ' ');
         const off = b.disabled || b.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '';
-        return t + off;
+        const hid = b.getClientRects().length === 0 ? ' [hidden]' : '';
+        return t + off + hid;
       })
       .filter(t => t && t.length < 60)
   ).catch(() => []);
@@ -660,7 +671,14 @@ async function readPanelExpiry(page) {
   await waitForText(page, /server renewal|next renewal|not found|404|sign in/i, 20000);
   await waitForText(page, /\d+\s*[dhms]\b[\s\S]{0,15}remaining|expired|suspended/i, 12000);
   await page.waitForTimeout(1000); // let countdown widgets settle
-  const state = await getPageState(page);
+  let state = await getPageState(page);
+  const PLACEHOLDER = /\{\{\s*\w+\s*\}\}/;
+  if (PLACEHOLDER.test(state.text)) {
+    // give a slow page a few more seconds to fill the template in
+    await page.waitForFunction(() => !/\{\{\s*\w+\s*\}\}/.test(document.body?.innerText || ''), null, { timeout: 8000 }).catch(() => {});
+    state = await getPageState(page);
+  }
+  const unrendered = PLACEHOLDER.test(state.text); // "every {{renewal}} hours" = no data for this server
   const section = await page.evaluate(() => {
     let best = '';
     for (const el of document.querySelectorAll('div,section,aside,main')) {
@@ -669,8 +687,8 @@ async function readPanelExpiry(page) {
     }
     return best;
   }).catch(() => '');
-  const hasPanel = /server renewal|next renewal/i.test(state.text) && !/404/.test(state.title);
-  return { state, hasPanel, ...parseServerExpiry(section ? section + '\n' + state.text : state.text) };
+  const hasPanel = /server renewal|next renewal/i.test(state.text) && !/404/.test(state.title) && !unrendered;
+  return { state, hasPanel, unrendered, ...parseServerExpiry(section ? section + '\n' + state.text : state.text) };
 }
 
 // Finds every server on the account (used if the configured URL is stale / the server was recreated)
@@ -702,7 +720,9 @@ async function renewServer(page, url) {
     return 'login';
   }
   if (!hasPanel) {
-    log(`[RENEW:${tag}] ❌ No "Server Renewal" panel (title: "${state.title}", landed on: ${state.url}) → wrong/deleted server URL?`);
+    log(panel.unrendered
+      ? `[RENEW:${tag}] ❌ Panel never loaded this server's data ("{{renewal}}" placeholders) → server deleted / wrong ID`
+      : `[RENEW:${tag}] ❌ No "Server Renewal" panel (title: "${state.title}", landed on: ${state.url}) → wrong/deleted server URL?`);
     return 'missing';
   }
 
@@ -724,6 +744,7 @@ async function renewServer(page, url) {
     return 'ok';
   }
 
+  await dismissCookieBanner(page);
   const btn = await findRenewButton(page);
   const btnEnabled = btn ? await isReallyEnabled(btn) : false;
 
