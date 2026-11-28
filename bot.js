@@ -5,7 +5,7 @@ const PORT = process.env.PORT || 10000;
 // Comma-separated panel URLs of every server to keep alive. Servers that no longer exist are dropped
 // automatically and the account's server list is searched, so new/recreated servers get picked up too.
 const SERVER_URLS = (process.env.PINGLESS_SERVER_URLS || process.env.PINGLESS_SERVER_URL ||
-  'https://dash.pingless.org/server/manage?id=959c6da6&mode=server,' +        // LA PEACE
+  'https://dash.pingless.org/server/manage?id=959c6da6&numeric=9221&mode=server,' +        // LA PEACE
   'https://dash.pingless.org/server/manage?id=29e3730f&numeric=12595&mode=server')  // bot server
   .split(',').map(u => u.trim()).filter(Boolean);
 const idOf = (u) => (u.match(/[?&]id=([\w-]+)/) || [])[1] || u;
@@ -691,20 +691,59 @@ async function readPanelExpiry(page) {
   return { state, hasPanel, unrendered, ...parseServerExpiry(section ? section + '\n' + state.text : state.text) };
 }
 
-// Finds every server on the account (used if the configured URL is stale / the server was recreated)
-async function discoverServerUrls(page) {
+// Finds the account's servers (used when a configured URL is stale / incomplete).
+// 1) scans the raw HTML of the server list for panel URLs (hrefs, onclick handlers, data-attributes)
+// 2) for any wanted server ID still missing, clicks the card that shows that ID and reads the URL it opens
+async function discoverServerUrls(page, wantedIds = []) {
   await page.goto(`https://${HOST}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
   await waitForText(page, /servers/i, 15000);
   const listHref = await page.evaluate(() => {
     const a = [...document.querySelectorAll('a')].find(x => /^\s*servers\s*$/i.test(x.innerText || ''));
     return a ? a.href : null;
   });
-  await page.goto(listHref || `https://${HOST}/servers`, { waitUntil: 'domcontentloaded', timeout: 45000 });
-  await waitForText(page, /server/i, 15000);
-  await page.waitForTimeout(2500);
-  return await page.evaluate(() =>
-    [...new Set([...document.querySelectorAll('a[href*="/server/manage"]')].map(a => a.href))]
-  );
+  const listUrl = listHref || `https://${HOST}/servers`;
+
+  const openList = async () => {
+    await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await waitForText(page, /server/i, 15000);
+    await page.waitForTimeout(3000);
+  };
+  await openList();
+
+  const urls = await page.evaluate(() => {
+    const html = document.documentElement.outerHTML.replace(/&amp;/g, '&');
+    const out = new Set();
+    for (const m of html.matchAll(/\/server\/manage\?id=[\w-]+&numeric=\d+(?:&mode=\w+)?/g)) {
+      out.add(location.origin + (m[0].includes('mode=') ? m[0] : m[0] + '&mode=server'));
+    }
+    return [...out];
+  });
+
+  for (const id of wantedIds) {
+    if (urls.some(u => u.includes(`id=${id}`))) continue;
+    try {
+      const el = page.getByText(id).first();
+      if (await el.isVisible().catch(() => false)) {
+        await el.click({ timeout: 5000 });
+        await page.waitForTimeout(3500);
+        const u = page.url();
+        if (u.includes('/server/manage') && u.includes(`id=${id}`)) {
+          log(`[RENEW] Found ${id} by clicking its card → ${u}`);
+          urls.push(u);
+        }
+        await openList();
+      }
+    } catch (e) {}
+  }
+
+  if (!urls.length) {
+    const st = await getPageState(page);
+    const hrefs = await page.evaluate(() =>
+      [...new Set([...document.querySelectorAll('a[href]')].map(a => a.getAttribute('href')))].slice(0, 25)
+    ).catch(() => []);
+    log(`[RENEW] Server list page: ${st.url}\n  Links: ${JSON.stringify(hrefs)}\n  Text: ${JSON.stringify(st.text.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 30))}`);
+  }
+  return urls;
 }
 
 // returns: 'ok' | 'login' | 'missing' | 'unreadable' | 'blocked' | 'failed'
@@ -843,7 +882,7 @@ async function checkRenewal() {
     // Some configured servers no longer exist (or none configured) → check the account's real server list
     if (dead.length || !serverUrls.length) {
       log(`[RENEW] ${dead.length} configured server(s) not found → searching your server list...`);
-      const found = await discoverServerUrls(page);
+      const found = await discoverServerUrls(page, dead.map(idOf));
       if (!found.length) {
         log('[RENEW] ⚠ Server list search found nothing. Set PINGLESS_SERVER_URLS to your panel URL(s).');
       } else {
