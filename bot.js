@@ -1,20 +1,126 @@
 const http = require('http');
+const https = require('https');
 
 const PORT = process.env.PORT || 10000;
-const SERVER_URL = process.env.PINGLESS_SERVER_URL || 'https://dash.pingless.org/server/manage?id=d3b24764&numeric=7703&mode=server';
-const SID = process.env.PINGLESS_SID || 's%3AaQiZM6asrmiAcuxbtOaRTJA4WW7mU4R1.j6CRk%2B9fHfCXRCaZBqRz8dFMHrGG8TptVv%2FzM69xHP4';
-const USER_ID = process.env.PINGLESS_USER_ID || '342814841943228420';
+// Comma-separated panel URLs of every server to keep alive. Servers that no longer exist are dropped
+// automatically and the account's server list is searched, so new/recreated servers get picked up too.
+const SERVER_URLS = (process.env.PINGLESS_SERVER_URLS || process.env.PINGLESS_SERVER_URL ||
+  'https://dash.pingless.org/server/manage?id=d3b24764&numeric=7703&mode=server,' +
+  'https://dash.pingless.org/server/manage?id=29e3730f&numeric=12595&mode=server,' +
+  'https://dash.pingless.org/server/manage?id=959c6da6&mode=server')  // LA PEACE
+  .split(',').map(u => u.trim()).filter(Boolean);
+const idOf = (u) => (u.match(/[?&]id=([\w-]+)/) || [])[1] || u;
+const SID = process.env.PINGLESS_SID;           // REQUIRED (set as env var, never hardcode)
+const USER_ID = process.env.PINGLESS_USER_ID;   // optional
 const HOST = 'dash.pingless.org';
 
-const RENEW_THRESHOLD_MIN = 60;   // renew when <= 1h left
+const RENEW_THRESHOLD_MIN = parseInt(process.env.RENEW_THRESHOLD_MIN || '60', 10); // renew when <= this many minutes left
 const RENEW_COST = 500;
-// If the timer can't be read but a ENABLED renew button exists, renew anyway? (risk: wasting credits)
+// If the timer can't be read but an ENABLED renew button exists, renew anyway? (risk: wasting credits)
 const RENEW_IF_UNKNOWN = process.env.RENEW_IF_UNKNOWN === 'true';
+// Log what would happen but never click the renew button (use with a big RENEW_THRESHOLD_MIN to test safely)
+const RENEW_DRY_RUN = process.env.RENEW_DRY_RUN === 'true';
 
 const BROWSER_RESTART_INTERVAL = 2.5 * 60 * 60 * 1000;
 
-function log(msg) {
+// ---- Discord logging (webhook URLs are secrets → env vars only)
+//   DISCORD_AFK_WEBHOOK      → #afk-logs      (AFK, rewards, coins, startup)
+//   DISCORD_RENEWAL_WEBHOOK  → #renewal-log   (renewals)
+//   DISCORD_WEBHOOK          → fallback: sends everything to one channel
+const DISCORD_AFK_URL = process.env.DISCORD_AFK_WEBHOOK || process.env.DISCORD_WEBHOOK ||
+  'https://discord.com/api/webhooks/1576214499319357681/UGhRk1jnDsz3QZ5BmKngT2fjB6RX_MVS6PhXVCTOLbpSZf_jGHOx1ofy2xuMsM529JX0';
+const DISCORD_RENEW_URL = process.env.DISCORD_RENEWAL_WEBHOOK || process.env.DISCORD_WEBHOOK ||
+  'https://discord.com/api/webhooks/1576214704219627561/s1051txQslKJTsa5e19j5zCgy98X2u9d8xanCO7LjGr5NjTtVJ6syMjTDnxuv-TMVbfN';
+// The "[AFK] Connected | ..." status line runs every 40s; only post it to Discord this often
+const AFK_DISCORD_INTERVAL_MS = parseInt(process.env.AFK_DISCORD_INTERVAL_MIN || '10', 10) * 60 * 1000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function postWebhook(urlStr, content) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return resolve({ status: 0 }); }
+    const data = JSON.stringify({ content, username: 'Pingless Bot', allowed_mentions: { parse: [] } });
+    const req = https.request(
+      {
+        hostname: u.hostname,
+        path: u.pathname + u.search,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => {
+          let retry = 0;
+          if (res.statusCode === 429) {
+            try { retry = (JSON.parse(body).retry_after || 1) * 1000; } catch (e) { retry = 2000; }
+          }
+          resolve({ status: res.statusCode, retry });
+        });
+      }
+    );
+    req.on('error', () => resolve({ status: 0 }));
+    req.setTimeout(10000, () => req.destroy());
+    req.write(data);
+    req.end();
+  });
+}
+
+// Batches log lines into few messages (Discord allows ~30 requests/min per webhook, 2000 chars each)
+class DiscordQueue {
+  constructor(url, { send = postWebhook, delay = 600, flushAfter = 4000 } = {}) {
+    this.url = url;
+    this.send = send;
+    this.delay = delay;
+    this.flushAfter = flushAfter;
+    this.buf = [];
+    this.timer = null;
+    this.sending = false;
+  }
+
+  push(line) {
+    if (!this.url) return;
+    line = String(line).replace(/```/g, "'''").slice(0, 1500);
+    this.buf.push(line);
+    if (this.buf.length > 300) this.buf.shift(); // never grow without bound if Discord is unreachable
+    if (!this.timer) this.timer = setTimeout(() => this.flush(), this.flushAfter);
+  }
+
+  async flush() {
+    this.timer = null;
+    if (this.sending || !this.url) return;
+    this.sending = true;
+    try {
+      while (this.buf.length) {
+        let chunk = '';
+        while (this.buf.length && chunk.length + this.buf[0].length + 1 < 1900) chunk += this.buf.shift() + '\n';
+        const content = '```\n' + chunk + '```';
+        let r = await this.send(this.url, content);
+        if (r.status === 429) {
+          await sleep(r.retry || 2000);
+          r = await this.send(this.url, content);
+        }
+        if (this.delay) await sleep(this.delay);
+      }
+    } finally {
+      this.sending = false;
+    }
+  }
+}
+
+const afkQueue = new DiscordQueue(DISCORD_AFK_URL);
+const renewQueue = new DiscordQueue(DISCORD_RENEW_URL);
+const AFK_TAGS = /^\[(AFK|BROWSER|REWARD|COINS|START|SERVER)\b/;
+const RENEW_TAGS = /^\[(RENEW|CHECK)\b/;
+let lastAfkDiscord = 0;
+
+// opts.discord === false → console only
+function log(msg, opts = {}) {
   console.log(`[${new Date().toISOString()}] ${msg}`);
+  if (opts.discord === false) return;
+  const q = RENEW_TAGS.test(msg) ? renewQueue : AFK_TAGS.test(msg) ? afkQueue : null;
+  if (q) q.push(`${new Date().toISOString().slice(11, 19)}Z ${msg}`);
 }
 
 let browser = null;
@@ -25,6 +131,7 @@ let lastSessionEarned = 0;
 let browserStartTime = Date.now();
 let checking = false;
 let server = null;
+let serverUrls = [...SERVER_URLS]; // replaced by auto-discovery if the configured URL stops working
 
 // ==================== BROWSER ====================
 async function initBrowser() {
@@ -64,10 +171,9 @@ async function initBrowser() {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   });
 
-  await context.addCookies([
-    { name: 'pingless.sid', value: SID, domain: HOST, path: '/', secure: true, httpOnly: true },
-    { name: 'userId', value: USER_ID, domain: HOST, path: '/', secure: true }
-  ]);
+  const cookies = [{ name: 'pingless.sid', value: SID, domain: HOST, path: '/', secure: true, httpOnly: true }];
+  if (USER_ID) cookies.push({ name: 'userId', value: USER_ID, domain: HOST, path: '/', secure: true });
+  await context.addCookies(cookies);
 
   browserStartTime = Date.now();
   log('[BROWSER] Ready');
@@ -132,6 +238,14 @@ async function getPageState(page) {
   }));
 }
 
+function isLoginPage(state) {
+  return (
+    /\/(login|signin|auth)\b/i.test(state.url || '') ||
+    (state.title || '').toLowerCase().includes('login') ||
+    (state.text || '').includes('Sign in')
+  );
+}
+
 // Wait until the page text contains something matching `regex` (JS-rendered content)
 async function waitForText(page, regex, timeout = 20000) {
   try {
@@ -146,13 +260,15 @@ async function waitForText(page, regex, timeout = 20000) {
   }
 }
 
+// Labeled patterns first. The bare "N credits" pattern comes LAST and ignores
+// "500 Credits per renewal" / "0.5 credits/min" / reward amounts that aren't the balance.
 function parseCredits(text) {
   const num = '([\\d,]+(?:\\.\\d+)?)';
   const patterns = [
-    new RegExp(`${num}\\s*credits?\\b`, 'i'),
-    new RegExp(`(?:balance|total credits?|your credits?|credits? balance|you have)[:\\s]*${num}`, 'i'),
-    new RegExp(`\\bcredits?[:\\s]+${num}\\b`, 'i'),
-    new RegExp(`${num}\\s*credits?\\b`, 'i')
+    new RegExp(`(?:balance|total credits?|your credits?|credits? balance)[:\\s]*${num}`, 'i'),
+    new RegExp(`you have\\s+${num}\\s*credits?\\b`, 'i'),
+    new RegExp(`${num}\\s*credits?\\b(?!\\s*(?:\\/|per\\b))`, 'i'),
+    new RegExp(`\\bcredits?\\s*:\\s*${num}\\b`, 'i'),
   ];
   for (const pattern of patterns) {
     const match = text.match(pattern);
@@ -205,16 +321,18 @@ function parseDuration(str) {
   return found ? total : null;
 }
 
-// Looks ONLY at lines related to expiry (and the line right after, since label/value are often split)
+// Looks ONLY at lines related to expiry (plus neighbouring lines, since label/value are often split)
 function parseServerExpiry(text) {
   text = text.replace(/\bO(?=\s*h\b)/g, '0');
+  // "47h 1m remaining" (works even when "remaining" is on the next line)
   const direct = text.match(/((?:\d+\s*(?:d|h|m|s)\b\s*)+)\s*remaining/i);
   const directMins = direct ? parseDuration(direct[1]) : null;
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
   const durKey = /(expir|remaining|time left|valid for|valid until|ends?\s+(?:in|at)|renews?\s+in)/i;
-  const skip = /(daily|claim|reward|afk)/i;
+  const skip = /(daily|claim|reward|afk|every\s+\d)/i;
 
   let expired = false;
+  let badge = false; // a standalone "Expired" / "Suspended" status badge
   let minutesLeft = null;
   let source = null;
 
@@ -227,8 +345,12 @@ function parseServerExpiry(text) {
       source = source || line;
     }
 
+    if (/^(expired|suspended)\.?$/i.test(line)) { badge = true; expired = true; source = line; continue; }
+
     if (!durKey.test(line)) continue;
-    const ctx = line + ' ' + (lines[i + 1] && !skip.test(lines[i + 1]) ? lines[i + 1] : '');
+    const prev = !/\d/.test(line) && lines[i - 1] && !skip.test(lines[i - 1]) ? lines[i - 1] : '';
+    const next = lines[i + 1] && !skip.test(lines[i + 1]) ? lines[i + 1] : '';
+    const ctx = `${prev} ${line} ${next}`.trim();
 
     // absolute date: "Expires on Nov 2, 2026 14:00" / "Valid until 2026-11-02 14:00"
     const abs = ctx.match(/(?:expires?\s*(?:on|at)?|valid until|until|ends at)[:\s]+(.{6,40})$/i);
@@ -254,7 +376,7 @@ function parseServerExpiry(text) {
     source = direct[0].replace(/\s+/g, ' ');
   }
 
-  return { expired, minutesLeft, source };
+  return { expired, badge, minutesLeft, source };
 }
 
 function parseAFKPage(text) {
@@ -307,7 +429,7 @@ async function startAFK() {
   const state = await getPageState(afkPage);
   log(`[AFK] Title: "${state.title}"`);
 
-  if (state.title.toLowerCase().includes('login') || state.text.includes('Sign in')) {
+  if (isLoginPage(state)) {
     log('[AFK] ❌ NOT LOGGED IN');
     return false;
   }
@@ -384,7 +506,9 @@ async function afkTick() {
     if (info.nextRewardSec !== null) status += ` | Next: ${info.nextRewardSec}s`;
     status += ` | Session: +${info.sessionEarned.toFixed(2)}`;
     if (earnedThisRound > 0) status += ` | +${earnedThisRound}`;
-    log(status);
+    const toDiscord = Date.now() - lastAfkDiscord >= AFK_DISCORD_INTERVAL_MS;
+    if (toDiscord) lastAfkDiscord = Date.now();
+    log(status, { discord: toDiscord });
   } catch (e) {
     log(`[AFK] Error: ${e.message}`);
     try {
@@ -408,7 +532,7 @@ async function checkReward() {
 
     const state = await getPageState(page);
 
-    if (state.title.toLowerCase().includes('login')) {
+    if (isLoginPage(state)) {
       log('[REWARD] ❌ NOT LOGGED IN');
       return;
     }
@@ -467,17 +591,75 @@ const RENEW_SELECTORS = [
   'button:has-text("Reactivate")'
 ];
 
+const CONFIRM_SELECTORS = [
+  '.swal2-confirm',
+  '[role="dialog"] button:has-text("Confirm")',
+  '[role="dialog"] button:has-text("Renew")',
+  'button:text-is("Confirm Renew")',
+  'button:text-is("Confirm")',
+  'button:text-is("Yes")',
+  'button:text-is("OK")',
+  'button:text-is("Proceed")'
+];
+
 async function findRenewButton(page) {
   for (const sel of RENEW_SELECTORS) {
     const btn = page.locator(sel).first();
     if (await btn.isVisible().catch(() => false)) return btn;
   }
-  return null;
+  // Fallback: the label may differ when expired ("Renew Server", "Renew for 500 credits", ...)
+  const handle = await page.evaluateHandle(() => {
+    const good = /renew|restore|reactivat|extend/i;
+    const bad = /bypass|buy|slot|back to|server list/i;
+    return [...document.querySelectorAll('button, a, [role="button"]')].find(el => {
+      const t = (el.innerText || '').trim();
+      return t && t.length < 60 && good.test(t) && !bad.test(t) && el.offsetParent !== null;
+    }) || null;
+  }).catch(() => null);
+  const el = handle && handle.asElement();
+  return el || null;
+}
+
+// isEnabled() only understands real <button disabled>; many UIs fake it with aria-disabled / a class
+async function isReallyEnabled(btn) {
+  if (!(await btn.isEnabled().catch(() => false))) return false;
+  return await btn.evaluate(el => {
+    const cls = (el.className && el.className.toString()) || '';
+    return (
+      el.getAttribute('aria-disabled') !== 'true' &&
+      !/\bdisabled\b/i.test(cls) &&
+      getComputedStyle(el).pointerEvents !== 'none'
+    );
+  }).catch(() => true);
+}
+
+async function listButtons(page) {
+  const items = await page.evaluate(() =>
+    [...document.querySelectorAll('button, a[role="button"], [role="button"]')]
+      .map(b => {
+        const t = (b.innerText || '').trim().replace(/\s+/g, ' ');
+        const off = b.disabled || b.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '';
+        return t + off;
+      })
+      .filter(t => t && t.length < 60)
+  ).catch(() => []);
+  return [...new Set(items)].slice(0, 30);
+}
+
+// Pull out toast / error / success lines so we can see WHY a renewal failed
+async function grabMessages(page) {
+  const st = await getPageState(page).catch(() => ({ text: '' }));
+  return st.text
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 3 && l.length < 140 && /(insufficient|not enough|failed|error|success|renewed|cannot|can't|already|too early)/i.test(l))
+    .slice(0, 6);
 }
 
 async function readPanelExpiry(page) {
-  await waitForText(page, /expir|renew|remaining|time left/i, 20000);
-  await page.waitForTimeout(2500); // let countdown widgets render
+  await waitForText(page, /server renewal|next renewal|not found|404|sign in/i, 20000);
+  await waitForText(page, /\d+\s*[dhms]\b[\s\S]{0,15}remaining|expired|suspended/i, 12000);
+  await page.waitForTimeout(1000); // let countdown widgets settle
   const state = await getPageState(page);
   const section = await page.evaluate(() => {
     let best = '';
@@ -487,7 +669,123 @@ async function readPanelExpiry(page) {
     }
     return best;
   }).catch(() => '');
-  return { state, ...parseServerExpiry(section ? section + '\n' + state.text : state.text) };
+  const hasPanel = /server renewal|next renewal/i.test(state.text) && !/404/.test(state.title);
+  return { state, hasPanel, ...parseServerExpiry(section ? section + '\n' + state.text : state.text) };
+}
+
+// Finds every server on the account (used if the configured URL is stale / the server was recreated)
+async function discoverServerUrls(page) {
+  await page.goto(`https://${HOST}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  await waitForText(page, /servers/i, 15000);
+  const listHref = await page.evaluate(() => {
+    const a = [...document.querySelectorAll('a')].find(x => /^\s*servers\s*$/i.test(x.innerText || ''));
+    return a ? a.href : null;
+  });
+  await page.goto(listHref || `https://${HOST}/servers`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  await waitForText(page, /server/i, 15000);
+  await page.waitForTimeout(2500);
+  return await page.evaluate(() =>
+    [...new Set([...document.querySelectorAll('a[href*="/server/manage"]')].map(a => a.href))]
+  );
+}
+
+// returns: 'ok' | 'login' | 'missing' | 'unreadable' | 'blocked' | 'failed'
+async function renewServer(page, url) {
+  const tag = (url.match(/[?&]id=([\w-]+)/) || [])[1] || 'server';
+
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  const panel = await readPanelExpiry(page);
+  const { state, hasPanel, expired, badge, minutesLeft, source } = panel;
+
+  if (isLoginPage(state)) {
+    log('[RENEW] ❌ NOT LOGGED IN (session cookie expired — update PINGLESS_SID)');
+    return 'login';
+  }
+  if (!hasPanel) {
+    log(`[RENEW:${tag}] ❌ No "Server Renewal" panel (title: "${state.title}", landed on: ${state.url}) → wrong/deleted server URL?`);
+    return 'missing';
+  }
+
+  if (minutesLeft !== null) {
+    log(`[RENEW:${tag}] Expired: ${expired} | Time left: ${Math.floor(minutesLeft / 60)}h ${Math.round(minutesLeft % 60)}m | from: "${source}"`);
+  } else {
+    log(`[RENEW:${tag}] Expired: ${expired} | Time left: UNKNOWN`);
+  }
+
+  // An "Expired" badge is authoritative; otherwise the countdown wins over loose "expired" text matches
+  let due;
+  if (badge) { due = true; log(`[RENEW:${tag}] 🔴 Server shows EXPIRED`); }
+  else if (minutesLeft !== null) due = minutesLeft <= RENEW_THRESHOLD_MIN;
+  else if (expired) due = true;
+  else due = null;
+
+  if (due === false) {
+    log(`[RENEW:${tag}] ⏳ ${(minutesLeft / 60).toFixed(1)}h left (renewing at ≤ ${(RENEW_THRESHOLD_MIN / 60).toFixed(1)}h). Skipping.`);
+    return 'ok';
+  }
+
+  const btn = await findRenewButton(page);
+  const btnEnabled = btn ? await isReallyEnabled(btn) : false;
+
+  if (due === null) {
+    const dbg = state.text.split('\n').map(l => l.trim()).filter(l => /expir|renew|remain|left|valid|status|time/i.test(l)).slice(0, 15);
+    log(`[RENEW:${tag}] Debug lines from panel:\n  ${dbg.join('\n  ') || '(none)'}`);
+    log(`[RENEW:${tag}] Buttons on page: ${JSON.stringify(await listButtons(page))}`);
+    if (RENEW_IF_UNKNOWN && btnEnabled) {
+      log(`[RENEW:${tag}] ⚠ Timer unreadable but renew button is enabled → renewing (RENEW_IF_UNKNOWN=true)`);
+    } else {
+      log(`[RENEW:${tag}] ⚠ Could not read expiry time → skipping (send me the lines above)`);
+      return 'unreadable';
+    }
+  }
+
+  log(`[RENEW:${tag}] ✅ Renewal is due`);
+  log(`[RENEW:${tag}] Buttons on page: ${JSON.stringify(await listButtons(page))}`);
+
+  if (!btn) {
+    log(`[RENEW:${tag}] ⚠ No renew button found on the panel`);
+    return 'blocked';
+  }
+  if (!btnEnabled) {
+    log(`[RENEW:${tag}] ⚠ Renew button is disabled → site not allowing renewal yet`);
+    return 'blocked';
+  }
+
+  const btnText = (await btn.textContent().catch(() => '')).trim().replace(/\s+/g, ' ');
+  if (RENEW_DRY_RUN) {
+    log(`[RENEW:${tag}] 🧪 DRY RUN — would click: "${btnText}"`);
+    return 'ok';
+  }
+
+  log(`[RENEW:${tag}] Clicking: "${btnText}"`);
+  await btn.click();
+  await page.waitForTimeout(3000);
+
+  for (const cs of CONFIRM_SELECTORS) {
+    const cb = page.locator(cs).last();
+    if (await cb.isVisible().catch(() => false)) {
+      log(`[RENEW:${tag}] Confirming via ${cs}`);
+      await cb.click();
+      await page.waitForTimeout(3000);
+      break;
+    }
+  }
+
+  const msgs = await grabMessages(page);
+  if (msgs.length) log(`[RENEW:${tag}] Page messages after click:\n  ${msgs.join('\n  ')}`);
+
+  // Verify
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+  const after = await readPanelExpiry(page);
+  const afterCredits = parseCredits(after.state.text);
+  if (afterCredits >= 0) logCoinChange(afterCredits);
+
+  if (after.minutesLeft !== null && after.minutesLeft > RENEW_THRESHOLD_MIN + 30) {
+    log(`[RENEW:${tag}] ✅ Renewed — now ${(after.minutesLeft / 60).toFixed(1)}h left`);
+    return 'ok';
+  }
+  log(`[RENEW:${tag}] ⚠ Clicked, but renewal NOT confirmed (time left now: ${after.minutesLeft === null ? 'unknown' : (after.minutesLeft / 60).toFixed(1) + 'h'}). Not enough credits (${RENEW_COST} needed)?`);
+  return 'failed';
 }
 
 async function checkRenewal() {
@@ -496,100 +794,47 @@ async function checkRenewal() {
   await blockAds(page, false);
 
   try {
-    // 1. Credits
+    // Credits are informational only — they must NOT block renewal (the number is easy to mis-parse
+    // and the site itself rejects the renewal if you can't afford it).
     await page.goto(`https://${HOST}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await waitForText(page, /credits?|balance/i, 15000);
     await page.waitForTimeout(2000);
 
     const dashState = await getPageState(page);
-    if (dashState.title.toLowerCase().includes('login')) {
-      log('[RENEW] ❌ NOT LOGGED IN');
+    if (isLoginPage(dashState)) {
+      log('[RENEW] ❌ NOT LOGGED IN (session cookie expired — update PINGLESS_SID)');
       return;
     }
 
     const credits = parseCredits(dashState.text);
     logCoinChange(credits);
-    log(`[RENEW] Credits: ${credits}`);
+    log(`[RENEW] Credits: ${credits >= 0 ? credits : 'unknown'}${credits >= 0 && credits < RENEW_COST ? ` (below ${RENEW_COST} — may fail)` : ''}`);
 
-    if (credits >= 0 && credits < RENEW_COST) {
-      log(`[RENEW] ⏳ Not enough credits (${credits} < ${RENEW_COST})`);
-      return;
+    const done = new Set();
+    const dead = [];
+    for (const url of serverUrls) {
+      const r = await renewServer(page, url);
+      if (r === 'login') return;
+      if (r === 'missing') dead.push(url);
+      else done.add(idOf(url));
     }
 
-    // 2. Server panel
-    await page.goto(SERVER_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const { state: panelState, expired, minutesLeft, source } = await readPanelExpiry(page);
-
-    if (panelState.title.includes('404')) {
-      log('[RENEW] ❌ 404');
-      return;
-    }
-
-    if (minutesLeft !== null) {
-      log(`[RENEW] Expired: ${expired} | Time left: ${Math.floor(minutesLeft / 60)}h ${Math.round(minutesLeft % 60)}m | from: "${source}"`);
-    } else {
-      log(`[RENEW] Expired: ${expired} | Time left: UNKNOWN`);
-      const dbg = panelState.text.split('\n').map(l => l.trim()).filter(l => /expir|renew|remain|left|valid|status|time/i.test(l)).slice(0, 15);
-      log(`[RENEW] Debug lines from panel:\n  ${dbg.join('\n  ') || '(none found — page may not have rendered)'}`);
-    }
-
-    const btn = await findRenewButton(page);
-    const btnEnabled = btn ? await btn.isEnabled().catch(() => false) : false;
-
-    let shouldRenew = false;
-    if (expired) {
-      shouldRenew = true;
-    } else if (minutesLeft !== null) {
-      shouldRenew = minutesLeft <= RENEW_THRESHOLD_MIN;
-      if (!shouldRenew) {
-        log(`[RENEW] ⏳ ${(minutesLeft / 60).toFixed(1)}h left (need ≤ ${RENEW_THRESHOLD_MIN / 60}h). Skipping.`);
-        return;
+    // Some configured servers no longer exist (or none configured) → check the account's real server list
+    if (dead.length || !serverUrls.length) {
+      log(`[RENEW] ${dead.length} configured server(s) not found → searching your server list...`);
+      const found = await discoverServerUrls(page);
+      if (!found.length) {
+        log('[RENEW] ⚠ Server list search found nothing. Set PINGLESS_SERVER_URLS to your panel URL(s).');
+      } else {
+        log(`[RENEW] Found on account:\n  ${found.join('\n  ')}`);
+        const extra = found.filter(u => !done.has(idOf(u)));
+        for (const url of extra) {
+          const r = await renewServer(page, url);
+          if (r === 'login') return;
+        }
+        const keep = serverUrls.filter(u => !dead.includes(u));
+        serverUrls = [...keep, ...extra].filter((u, i, a) => a.findIndex(x => idOf(x) === idOf(u)) === i);
       }
-    } else if (RENEW_IF_UNKNOWN && btnEnabled) {
-      log('[RENEW] ⚠ Timer unreadable but renew button is enabled → renewing (RENEW_IF_UNKNOWN=true)');
-      shouldRenew = true;
-    } else {
-      log('[RENEW] ⚠ Could not read expiry time → skipping (send me the debug lines above)');
-      return;
-    }
-
-    if (!shouldRenew) return;
-
-    if (!btn) {
-      log('[RENEW] ⚠ No renew button found');
-      return;
-    }
-    if (!btnEnabled) {
-      log('[RENEW] ⚠ Renew button is disabled → site not allowing renewal yet');
-      return;
-    }
-
-    log('[RENEW] ✅ Time to renew');
-    const btnText = (await btn.textContent().catch(() => '')).trim();
-    log(`[RENEW] Clicking: "${btnText}"`);
-    await btn.click();
-    await page.waitForTimeout(3000);
-
-    for (const cs of ['button:has-text("Confirm Renew")', 'button:has-text("Confirm")', 'button:has-text("Yes")', 'button:has-text("OK")']) {
-      const cb = page.locator(cs).last();
-      if (await cb.isVisible().catch(() => false)) {
-        log(`[RENEW] Confirming via ${cs}`);
-        await cb.click();
-        await page.waitForTimeout(3000);
-        break;
-      }
-    }
-
-    // 3. Verify
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
-    const after = await readPanelExpiry(page);
-    const afterCredits = parseCredits(after.state.text);
-    if (afterCredits >= 0) logCoinChange(afterCredits);
-
-    if (after.minutesLeft !== null && !after.expired && (minutesLeft === null || after.minutesLeft > minutesLeft + 30)) {
-      log(`[RENEW] ✅ Renewed — now ${(after.minutesLeft / 60).toFixed(1)}h left`);
-    } else {
-      log(`[RENEW] ⚠ Clicked, but could not confirm renewal (time left now: ${after.minutesLeft === null ? 'unknown' : (after.minutesLeft / 60).toFixed(1) + 'h'})`);
     }
   } catch (e) {
     log(`[RENEW] ERROR: ${e.message}`);
@@ -615,7 +860,8 @@ async function checkAll() {
 }
 
 async function main() {
-  log('[START] Pingless bot v17 (renew ≤ 1h)');
+  log(`[START] 🚀 Pingless bot v19 online (renew ≤ ${RENEW_THRESHOLD_MIN}min${RENEW_DRY_RUN ? ', DRY RUN' : ''})`);
+  log(`[START] Discord logging → afk-logs: ${DISCORD_AFK_URL ? 'ON' : 'off'} | renewal-log: ${DISCORD_RENEW_URL ? 'ON' : 'off'}`, { discord: false });
   await initBrowser();
 
   const ok = await startAFK();
@@ -630,16 +876,24 @@ async function main() {
 }
 
 if (require.main === module) {
+  if (!SID) {
+    console.error('Missing PINGLESS_SID environment variable (your pingless.sid cookie value).');
+    process.exit(1);
+  }
   server = http.createServer((q, s) => s.end('alive'));
   server.listen(PORT, () => log(`[SERVER] listening on ${PORT}`));
   setInterval(afkTick, 40 * 1000);
   main();
 
+  process.on('unhandledRejection', (e) => log(`[START] ❌ Unhandled error: ${e && e.message ? e.message : e}`));
+  process.on('uncaughtException', (e) => log(`[START] ❌ Uncaught exception: ${e && e.message ? e.message : e}`));
+
   process.on('SIGTERM', async () => {
-    log('SIGTERM received');
+    log('[START] 🛑 SIGTERM received — shutting down');
     if (browser) await browser.close().catch(() => {});
+    await Promise.all([afkQueue.flush(), renewQueue.flush()]).catch(() => {});
     server.close(() => process.exit(0));
   });
 }
 
-module.exports = { parseServerExpiry, parseDuration, parseCredits };
+module.exports = { parseServerExpiry, parseDuration, parseCredits, DiscordQueue };
