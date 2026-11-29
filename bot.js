@@ -11,7 +11,8 @@ const SERVER_URLS = (process.env.PINGLESS_SERVER_URLS || process.env.PINGLESS_SE
 const idOf = (u) => (u.match(/[?&]id=([\w-]+)/) || [])[1] || u;
 const SID = process.env.PINGLESS_SID;           // REQUIRED (set as env var, never hardcode)
 const USER_ID = process.env.PINGLESS_USER_ID;   // optional
-const HOST = 'dash.pingless.org';
+const BASE = (process.env.PANEL_BASE || 'https://dash.pingless.org').replace(/\/$/, '');
+const HOST = new URL(BASE).hostname;
 
 const RENEW_THRESHOLD_MIN = parseInt(process.env.RENEW_THRESHOLD_MIN || '60', 10); // renew when <= this many minutes left
 const RENEW_COST = 500;
@@ -127,6 +128,8 @@ let context = null;
 let afkPage = null;
 let lastCredits = -1;
 let lastSessionEarned = 0;
+let disconnectStreak = 0;
+let nextReloadAt = 0;
 let browserStartTime = Date.now();
 let checking = false;
 let server = null;
@@ -170,8 +173,8 @@ async function initBrowser() {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   });
 
-  const cookies = [{ name: 'pingless.sid', value: SID, domain: HOST, path: '/', secure: true, httpOnly: true }];
-  if (USER_ID) cookies.push({ name: 'userId', value: USER_ID, domain: HOST, path: '/', secure: true });
+  const cookies = [{ name: 'pingless.sid', value: SID, domain: HOST, path: '/', secure: BASE.startsWith('https'), httpOnly: true }];
+  if (USER_ID) cookies.push({ name: 'userId', value: USER_ID, domain: HOST, path: '/', secure: BASE.startsWith('https') });
   await context.addCookies(cookies);
 
   browserStartTime = Date.now();
@@ -187,7 +190,7 @@ async function blockAds(page, strict = true) {
     let host = '';
     try { host = new URL(request.url()).hostname.toLowerCase(); } catch (e) {}
 
-    if (host === 'pingless.org' || host.endsWith('.pingless.org')) return route.continue();
+    if (host === HOST || host === 'pingless.org' || host.endsWith('.pingless.org')) return route.continue();
 
     if (
       host.endsWith('cloudflare.com') ||
@@ -216,10 +219,10 @@ async function blockAds(page, strict = true) {
     page.on('framenavigated', async (frame) => {
       if (frame !== page.mainFrame()) return;
       const url = frame.url();
-      if (!url.includes('pingless.org')) {
+      if (!url.includes('pingless.org') && !url.includes(HOST)) {
         log(`[AFK] Left site → ${url}. Forcing back...`);
         try {
-          await page.goto(`https://${HOST}/afk`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          await page.goto(`${BASE}/afk`, { waitUntil: 'domcontentloaded', timeout: 30000 });
         } catch (e) {
           log(`[AFK] Force back failed: ${e.message}`);
         }
@@ -379,9 +382,9 @@ function parseServerExpiry(text) {
 }
 
 function parseAFKPage(text) {
+  // \bconnected\b can't match inside "Disconnected"; any "disconnected / not connected / offline" wins
   const connected =
-    /connection\s*status[\s\S]{0,120}?connected/i.test(text) ||
-    (/\bconnected\b/i.test(text) && !/disconnected|not\s+connected|offline/i.test(text));
+    /\bconnected\b/i.test(text) && !/\b(?:dis-?connected|not\s+connected|offline)\b/i.test(text);
 
   let activeUsers = null;
   const usersMatch = text.match(/active\s*users[\s\S]{0,50}?(\d+)/i) ||
@@ -418,7 +421,7 @@ async function startAFK() {
   afkPage = await context.newPage();
   await blockAds(afkPage, true);
 
-  const resp = await afkPage.goto(`https://${HOST}/afk`, {
+  const resp = await afkPage.goto(`${BASE}/afk`, {
     waitUntil: 'domcontentloaded',
     timeout: 45000
   });
@@ -468,7 +471,7 @@ async function afkTick() {
       !currentUrl.includes('/afk')
     ) {
       log(`[AFK] Bad state → "${title}"`);
-      await afkPage.goto(`https://${HOST}/afk`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await afkPage.goto(`${BASE}/afk`, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await afkPage.waitForTimeout(6000);
       return;
     }
@@ -486,10 +489,26 @@ async function afkTick() {
     const info = parseAFKPage(state.text);
 
     if (!info.connected) {
-      log('[AFK] Detected Disconnected → forcing reload...');
-      await afkPage.goto(`https://${HOST}/afk`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      // Back off: reload now, then wait 2 → 5 → 10 min between forced reloads. Reloading a page every 40s can itself
+      // knock another session off (if the site only allows one at a time) and just hammers the site.
+      if (Date.now() < nextReloadAt) return;
+      disconnectStreak++;
+      const scale = parseFloat(process.env.AFK_BACKOFF_SCALE || '1');
+      const waits = [0, 120, 300, 600];
+      const waitSec = waits[Math.min(disconnectStreak, 3)] * scale;
+      nextReloadAt = Date.now() + waitSec * 1000;
+      const reasons = state.text.split('\n').map((l) => l.trim())
+        .filter((l) => l && l.length < 140 && /(status|disconnect|another|already|multiple|duplicate|\bip\b|limit|session|error|blocked|conflict|device|network)/i.test(l))
+        .slice(0, 8);
+      log(`[AFK] ⚠ Detected Disconnected (#${disconnectStreak} in a row) → reloading${waitSec ? `, then waiting ${Math.round(waitSec)}s before the next forced reload` : ''}\n  Page says: ${JSON.stringify(reasons)}`);
+      await afkPage.goto(`${BASE}/afk`, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await afkPage.waitForTimeout(7000);
       return;
+    }
+    if (disconnectStreak > 0) {
+      log(`[AFK] ✅ Reconnected after ${disconnectStreak} disconnect(s) in a row`);
+      disconnectStreak = 0;
+      nextReloadAt = 0;
     }
 
     let earnedThisRound = 0;
@@ -525,7 +544,7 @@ async function checkReward() {
   await blockAds(page, false);
 
   try {
-    await page.goto(`https://${HOST}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(`${BASE}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await waitForText(page, /credits?|balance|reward/i, 15000);
     await page.waitForTimeout(2000);
 
@@ -671,6 +690,11 @@ async function readPanelExpiry(page) {
   await waitForText(page, /server renewal|next renewal|not found|404|sign in/i, 20000);
   await waitForText(page, /\d+\s*[dhms]\b[\s\S]{0,15}remaining|expired|suspended/i, 12000);
   await page.waitForTimeout(1000); // let countdown widgets settle
+  return await parsePanelNow(page);
+}
+
+// Parses whatever the panel shows RIGHT NOW (no waiting)
+async function parsePanelNow(page) {
   let state = await getPageState(page);
   const PLACEHOLDER = /\{\{\s*\w+\s*\}\}/;
   if (PLACEHOLDER.test(state.text)) {
@@ -695,13 +719,13 @@ async function readPanelExpiry(page) {
 // 1) scans the raw HTML of the server list for panel URLs (hrefs, onclick handlers, data-attributes)
 // 2) for any wanted server ID still missing, clicks the card that shows that ID and reads the URL it opens
 async function discoverServerUrls(page, wantedIds = []) {
-  await page.goto(`https://${HOST}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  await page.goto(`${BASE}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
   await waitForText(page, /servers/i, 15000);
   const listHref = await page.evaluate(() => {
     const a = [...document.querySelectorAll('a')].find(x => /^\s*servers\s*$/i.test(x.innerText || ''));
     return a ? a.href : null;
   });
-  const listUrl = listHref || `https://${HOST}/servers`;
+  const listUrl = listHref || `${BASE}/servers`;
 
   const openList = async () => {
     await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -746,6 +770,38 @@ async function discoverServerUrls(page, wantedIds = []) {
   return urls;
 }
 
+// ---- smarter timing: never trust a single reading ----------------------------------------------------------
+const MIN_RENEW_GAP_H = parseFloat(process.env.MIN_RENEW_GAP_H || '6'); // never click twice within this many hours
+const dueTrack = {};   // tag → { dueMs }  the expiry instant implied by the countdown; it only ever moves LATER (renewals)
+const strikes = {};    // tag → consecutive "expiry suddenly earlier than predicted" readings
+const lastRenew = {};  // tag → time of our last click
+let nextCheckMs = 15 * 60 * 1000;
+
+const fmtMin = (m) => {
+  if (m === null || m === undefined) return 'unknown';
+  const t = Math.max(0, Math.round(m));
+  return `${Math.floor(t / 60)}h ${t % 60}m`;
+};
+const readingStr = (r) => (r.badge ? 'EXPIRED' : fmtMin(r.minutesLeft));
+const sameReading = (a, b) =>
+  !!((a.badge && b.badge) ||
+    (!a.badge && !b.badge && a.minutesLeft !== null && b.minutesLeft !== null && Math.abs(a.minutesLeft - b.minutesLeft) <= 3));
+
+// Confirms a "due" reading BEFORE spending credits: a second read after the page has settled, then a third read
+// after a full reload. A widget that flashes "0h 0m" while loading can't fool all three.
+async function confirmDue(page, first, tag) {
+  const reads = [first];
+  await page.waitForTimeout(6000);
+  reads.push(await parsePanelNow(page));
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+  await readPanelExpiry(page);
+  await page.waitForTimeout(6000);
+  reads.push(await parsePanelNow(page));
+  const ok = sameReading(reads[0], reads[1]) && sameReading(reads[1], reads[2]);
+  log(`[RENEW:${tag}] 🔎 Confirmation reads: ${reads.map(readingStr).join(' → ')} → ${ok ? 'consistent' : 'INCONSISTENT'}`);
+  return { ok, reads, last: reads[2] };
+}
+
 // returns: 'ok' | 'login' | 'missing' | 'unreadable' | 'blocked' | 'failed'
 async function renewServer(page, url) {
   const tag = (url.match(/[?&]id=([\w-]+)/) || [])[1] || 'server';
@@ -765,10 +821,32 @@ async function renewServer(page, url) {
     return 'missing';
   }
 
-  if (minutesLeft !== null) {
-    log(`[RENEW:${tag}] Expired: ${expired} | Time left: ${Math.floor(minutesLeft / 60)}h ${Math.round(minutesLeft % 60)}m | from: "${source}"`);
-  } else {
-    log(`[RENEW:${tag}] Expired: ${expired} | Time left: UNKNOWN`);
+  log(minutesLeft !== null
+    ? `[RENEW:${tag}] Expired: ${expired} | Time left: ${fmtMin(minutesLeft)} | from: "${source}"`
+    : `[RENEW:${tag}] Expired: ${expired} | Time left: UNKNOWN`);
+
+  // Continuity check: the implied expiry instant is constant between renewals and only ever moves later.
+  // A reading that suddenly lands EARLIER than predicted is a glitch → needs two checks in a row to be believed.
+  if (minutesLeft !== null && !badge) {
+    const dueMs = Date.now() + minutesLeft * 60000;
+    const prev = dueTrack[tag];
+    if (prev) {
+      const shift = (dueMs - prev.dueMs) / 60000;
+      if (Math.abs(shift) > 10) {
+        log(`[RENEW:${tag}] ↔ Expiry moved ${shift > 0 ? '+' : ''}${Math.round(shift)} min since the last check${shift > 0 ? ' (renewed elsewhere?)' : ''}`);
+      }
+      if (shift < -10 && minutesLeft <= RENEW_THRESHOLD_MIN) {
+        strikes[tag] = (strikes[tag] || 0) + 1;
+        if (strikes[tag] < 2) {
+          log(`[RENEW:${tag}] ⚠ Reads ${fmtMin(minutesLeft)} but the last check predicted ${fmtMin((prev.dueMs - Date.now()) / 60000)} → treating it as a glitch, re-checking in 5 min`);
+          nextCheckMs = Math.min(nextCheckMs, 5 * 60000);
+          return 'ok';
+        }
+      } else {
+        strikes[tag] = 0;
+      }
+    }
+    dueTrack[tag] = { dueMs };
   }
 
   // An "Expired" badge is authoritative; otherwise the countdown wins over loose "expired" text matches
@@ -778,9 +856,32 @@ async function renewServer(page, url) {
   else if (expired) due = true;
   else due = null;
 
+  // poll faster only when the renewal window is close
+  if (minutesLeft !== null && !badge && minutesLeft - RENEW_THRESHOLD_MIN <= 45) nextCheckMs = Math.min(nextCheckMs, 5 * 60000);
+
   if (due === false) {
     log(`[RENEW:${tag}] ⏳ ${(minutesLeft / 60).toFixed(1)}h left (renewing at ≤ ${(RENEW_THRESHOLD_MIN / 60).toFixed(1)}h). Skipping.`);
     return 'ok';
+  }
+
+  if (due === true) {
+    const gapMs = (badge ? 0.5 : MIN_RENEW_GAP_H) * 3600e3;
+    if (lastRenew[tag] && Date.now() - lastRenew[tag] < gapMs) {
+      log(`[RENEW:${tag}] ⚠ Already clicked renew ${Math.round((Date.now() - lastRenew[tag]) / 60000)} min ago → not clicking again yet`);
+      return 'blocked';
+    }
+    const conf = await confirmDue(page, panel, tag);
+    if (!conf.ok) {
+      log(`[RENEW:${tag}] ⚠ Readings disagree → NOT clicking (re-checking in 5 min)`);
+      nextCheckMs = Math.min(nextCheckMs, 5 * 60000);
+      return 'unreadable';
+    }
+    const last = conf.last;
+    if (!(last.badge || (last.minutesLeft !== null && last.minutesLeft <= RENEW_THRESHOLD_MIN))) {
+      log(`[RENEW:${tag}] ⏳ Fresh reading (${readingStr(last)}) says NOT due → no click`);
+      return 'ok';
+    }
+    log(`[RENEW:${tag}] ✅ Confirmed due by 3 consistent readings (${conf.reads.map(readingStr).join(' → ')}; renewing at ≤ ${RENEW_THRESHOLD_MIN}m)`);
   }
 
   await dismissCookieBanner(page);
@@ -799,7 +900,6 @@ async function renewServer(page, url) {
     }
   }
 
-  log(`[RENEW:${tag}] ✅ Renewal is due`);
   log(`[RENEW:${tag}] Buttons on page: ${JSON.stringify(await listButtons(page))}`);
 
   if (!btn) {
@@ -818,6 +918,7 @@ async function renewServer(page, url) {
   }
 
   log(`[RENEW:${tag}] Clicking: "${btnText}"`);
+  lastRenew[tag] = Date.now();
   await btn.click();
   await page.waitForTimeout(3000);
 
@@ -842,6 +943,8 @@ async function renewServer(page, url) {
 
   if (after.minutesLeft !== null && after.minutesLeft > RENEW_THRESHOLD_MIN + 30) {
     log(`[RENEW:${tag}] ✅ Renewed — now ${(after.minutesLeft / 60).toFixed(1)}h left`);
+    dueTrack[tag] = { dueMs: Date.now() + after.minutesLeft * 60000 };
+    strikes[tag] = 0;
     return 'ok';
   }
   log(`[RENEW:${tag}] ⚠ Clicked, but renewal NOT confirmed (time left now: ${after.minutesLeft === null ? 'unknown' : (after.minutesLeft / 60).toFixed(1) + 'h'}). Not enough credits (${RENEW_COST} needed)?`);
@@ -856,7 +959,7 @@ async function checkRenewal() {
   try {
     // Credits are informational only — they must NOT block renewal (the number is easy to mis-parse
     // and the site itself rejects the renewal if you can't afford it).
-    await page.goto(`https://${HOST}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(`${BASE}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await waitForText(page, /credits?|balance/i, 15000);
     await page.waitForTimeout(2000);
 
@@ -907,6 +1010,7 @@ async function checkRenewal() {
 async function checkAll() {
   if (checking) return log('[CHECK] Previous check still running, skipping');
   checking = true;
+  nextCheckMs = 15 * 60 * 1000;
   log('--- CHECK ---');
   try {
     await checkReward();
@@ -931,8 +1035,12 @@ async function main() {
     return;
   }
 
-  await checkAll();
-  setInterval(checkAll, 15 * 60 * 1000);
+  const loop = async () => {
+    await checkAll();
+    log(`[CHECK] Next check in ${Math.round(nextCheckMs / 60000)} min`, { discord: false });
+    setTimeout(loop, nextCheckMs);
+  };
+  loop();
 }
 
 if (require.main === module) {
@@ -942,7 +1050,7 @@ if (require.main === module) {
   }
   server = http.createServer((q, s) => s.end('alive'));
   server.listen(PORT, () => log(`[SERVER] listening on ${PORT}`));
-  setInterval(afkTick, 40 * 1000);
+  setInterval(afkTick, (parseInt(process.env.AFK_TICK_SEC || '40', 10) || 40) * 1000);
   main();
 
   process.on('unhandledRejection', (e) => log(`[START] ❌ Unhandled error: ${e && e.message ? e.message : e}`));
@@ -956,4 +1064,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseServerExpiry, parseDuration, parseCredits, DiscordQueue };
+module.exports = { parseServerExpiry, parseDuration, parseCredits, DiscordQueue, sameReading, fmtMin, parseAFKPage };
