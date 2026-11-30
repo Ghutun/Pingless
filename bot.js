@@ -19,7 +19,7 @@ const RENEW_COST = 500;
 // If the timer can't be read but an ENABLED renew button exists, renew anyway? (risk: wasting credits)
 const RENEW_IF_UNKNOWN = process.env.RENEW_IF_UNKNOWN === 'true';
 // Log what would happen but never click the renew button (use with a big RENEW_THRESHOLD_MIN to test safely)
-// AFK_ENABLED=false → this service does NOT sit on the AFK page; it only claims the daily reward and renews servers.
+// AFK_ENABLED=false → this service does NOT sit on the AFK page; it only renews servers.
 // (Pingless seems to allow only one live AFK connection per network, so run AFK on just one service.)
 const AFK_ENABLED = process.env.AFK_ENABLED !== 'false';
 const RENEW_DRY_RUN = process.env.RENEW_DRY_RUN === 'true';
@@ -27,7 +27,7 @@ const RENEW_DRY_RUN = process.env.RENEW_DRY_RUN === 'true';
 const BROWSER_RESTART_INTERVAL = 2.5 * 60 * 60 * 1000;
 
 // ---- Discord logging (webhook URLs are secrets → env vars only)
-//   DISCORD_AFK_WEBHOOK      → #afk-logs      (AFK, rewards, coins, startup)
+//   DISCORD_AFK_WEBHOOK      → #afk-logs      (AFK, coins, startup)
 //   DISCORD_RENEWAL_WEBHOOK  → #renewal-log   (renewals)
 //   DISCORD_WEBHOOK          → fallback: sends everything to one channel
 const DISCORD_AFK_URL = process.env.DISCORD_AFK_WEBHOOK || process.env.DISCORD_WEBHOOK ||
@@ -138,6 +138,7 @@ let wsLogCount = 0;
 let accountLogged = false;
 let closeLogs = 0;
 let msgLogs = 0;
+let afkStateLogs = 0;
 const redact = (t) => String(t).replace(/[A-Za-z0-9_\-+/=]{24,}/g, '…').slice(0, 220); // hide anything token-like
 const afkConsole = [];          // last browser-console errors from the AFK page
 const blockedSeen = new Set();  // hosts our strict AFK filter refused (a needed script might be among them)
@@ -306,14 +307,6 @@ function logCoinChange(current) {
   if (current >= 0) lastCredits = current;
 }
 
-function parseRewardInfo(text) {
-  const available = /daily reward is available/i.test(text);
-  let timer = null;
-  const match = text.match(/next claim in\s*(\d{1,2}:\d{2}:\d{2})/i);
-  if (match) timer = match[1];
-  return { available, timer, ready: available && !timer };
-}
-
 // "1d 2h 3m", "23 hours 15 minutes", "2h", "45m", "23:15:42"  -> minutes (or null)
 function parseDuration(str) {
   const clock = str.match(/\b(\d{1,3}):(\d{2}):(\d{2})\b/);
@@ -440,7 +433,13 @@ async function watchWebSocketFrames(page) {
         const reason = buf.length > 2 ? buf.slice(2).toString('utf8') : '';
         if (closeLogs++ < 6 || closeLogs % 25 === 0) log(`[AFK] 🔌 Server CLOSED the connection → code ${code}${reason ? `, reason: "${redact(reason)}"` : ' (no reason given)'}  [#${closeLogs}]`);
       } else if (response.opcode === 1) {
-        if (msgLogs++ < 6 || msgLogs % 25 === 0) log(`[AFK] 🔌 Server message: ${redact(response.payloadData)}  [#${msgLogs}]`);
+        let type = '';
+        try { type = JSON.parse(response.payloadData).type || ''; } catch (e) {}
+        if (type === 'afk_state') {
+          if (afkStateLogs++ < 2) log(`[AFK] 🔌 Server message: ${redact(response.payloadData)}  (routine afk_state updates arrive every second — only the first 2 are logged)`);
+        } else if (msgLogs++ < 20) {
+          log(`[AFK] 🔌 Server message: ${redact(response.payloadData)}  [#${msgLogs}]`);
+        }
       }
     });
   } catch (e) {
@@ -552,8 +551,8 @@ async function afkTick() {
       if (Date.now() - afkLoadedAt < AFK_GRACE_MS) return; // still giving the page time to connect
       disconnectStreak++;
       const scale = parseFloat(process.env.AFK_BACKOFF_SCALE || '1');
-      const waits = [0, 120, 300, 600];
-      const waitSec = waits[Math.min(disconnectStreak, 3)] * scale;
+      const waits = [0, 120, 300, 600, 1800];
+      const waitSec = waits[Math.min(disconnectStreak, 4)] * scale;
       nextReloadAt = Date.now() + waitSec * 1000;
       const lines = state.text.split('\n').map((l) => l.trim()).filter(Boolean);
       const at = lines.findIndex((l) => /connection\s*status/i.test(l));
@@ -565,6 +564,7 @@ async function afkTick() {
         msg += `\n  Browser console: ${JSON.stringify(afkConsole)}`;
         msg += `\n  Blocked by our filter: ${JSON.stringify([...blockedSeen].slice(0, 12))}`;
       }
+      if (disconnectStreak === 3) msg += '\n  💡 Another service/account on the same network probably holds the one live AFK slot. Run AFK on only ONE of them (set AFK_ENABLED=false on the other).';
       log(msg);
       await afkPage.goto(`${BASE}/afk`, { waitUntil: 'domcontentloaded', timeout: 45000 });
       afkLoadedAt = Date.now();
@@ -600,66 +600,6 @@ async function afkTick() {
     } catch (e2) {
       log(`[AFK] Recovery failed: ${e2.message}`);
     }
-  }
-}
-
-// ==================== REWARD ====================
-async function checkReward() {
-  log('[REWARD] Checking...');
-  const page = await context.newPage();
-  await blockAds(page, false);
-
-  try {
-    await page.goto(`${BASE}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await waitForText(page, /credits?|balance|reward/i, 15000);
-    await page.waitForTimeout(2000);
-
-    const state = await getPageState(page);
-
-    if (isLoginPage(state)) {
-      log('[REWARD] ❌ NOT LOGGED IN');
-      return;
-    }
-
-    const credits = parseCredits(state.text);
-    logCoinChange(credits);
-
-    const rewardInfo = parseRewardInfo(state.text);
-    log(`[REWARD] Available: ${rewardInfo.available} | Timer: ${rewardInfo.timer || 'none'} | Ready: ${rewardInfo.ready}`);
-
-    if (!rewardInfo.ready) {
-      log(`[REWARD] ⏳ Not ready (Timer: ${rewardInfo.timer}), skipping`);
-      return;
-    }
-
-    const selectors = [
-      'button:has-text("Claim")',
-      'button:has-text("Reward")',
-      'button:has-text("Collect")',
-      'button:has-text("150")',
-      'button:has-text("Daily")'
-    ];
-
-    for (const sel of selectors) {
-      const btn = page.locator(sel).first();
-      if (await btn.isVisible().catch(() => false)) {
-        const btnText = (await btn.textContent().catch(() => '')).trim();
-        log(`[REWARD] Clicking: "${btnText}"`);
-        await btn.click();
-        await page.waitForTimeout(4000);
-
-        const after = await getPageState(page);
-        const afterCredits = parseCredits(after.text);
-        if (afterCredits >= 0) logCoinChange(afterCredits);
-
-        log('[REWARD] ✅ Claimed');
-        break;
-      }
-    }
-  } catch (e) {
-    log(`[REWARD] ERROR: ${e.message}`);
-  } finally {
-    await page.close().catch(() => {});
   }
 }
 
@@ -1099,7 +1039,6 @@ async function checkAll() {
   nextCheckMs = 15 * 60 * 1000;
   log('--- CHECK ---');
   try {
-    await checkReward();
     await checkRenewal();
   } catch (e) {
     log(`[CHECK] Error: ${e.message}`);
@@ -1115,7 +1054,7 @@ async function main() {
   log(`[START] Config → session cookie: ${SID ? 'set' : 'MISSING'} | userId cookie: ${USER_ID ? 'set' : 'MISSING (set PINGLESS_USER_ID to THIS account\'s userId cookie)'}`);
   await initBrowser();
 
-  if (!AFK_ENABLED) log('[AFK] AFK is switched OFF on this service (AFK_ENABLED=false) → only daily reward + renewals run here');
+  if (!AFK_ENABLED) log('[AFK] AFK is switched OFF on this service (AFK_ENABLED=false) → only server renewals run here');
   const ok = AFK_ENABLED ? await startAFK() : true;
   if (!ok) {
     log('[START] Login failed → retry in 5 min');
