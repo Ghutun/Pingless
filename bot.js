@@ -19,6 +19,9 @@ const RENEW_COST = 500;
 // If the timer can't be read but an ENABLED renew button exists, renew anyway? (risk: wasting credits)
 const RENEW_IF_UNKNOWN = process.env.RENEW_IF_UNKNOWN === 'true';
 // Log what would happen but never click the renew button (use with a big RENEW_THRESHOLD_MIN to test safely)
+// AFK_ENABLED=false → this service does NOT sit on the AFK page; it only claims the daily reward and renews servers.
+// (Pingless seems to allow only one live AFK connection per network, so run AFK on just one service.)
+const AFK_ENABLED = process.env.AFK_ENABLED !== 'false';
 const RENEW_DRY_RUN = process.env.RENEW_DRY_RUN === 'true';
 
 const BROWSER_RESTART_INTERVAL = 2.5 * 60 * 60 * 1000;
@@ -130,6 +133,16 @@ let lastCredits = -1;
 let lastSessionEarned = 0;
 let disconnectStreak = 0;
 let nextReloadAt = 0;
+let afkLoadedAt = 0;
+let wsLogCount = 0;
+let accountLogged = false;
+let closeLogs = 0;
+let msgLogs = 0;
+const redact = (t) => String(t).replace(/[A-Za-z0-9_\-+/=]{24,}/g, '…').slice(0, 220); // hide anything token-like
+const afkConsole = [];          // last browser-console errors from the AFK page
+const blockedSeen = new Set();  // hosts our strict AFK filter refused (a needed script might be among them)
+// don't call the page 'disconnected' (or reload it) until it has had this long to connect — the live connection can take a while
+const AFK_GRACE_MS = parseFloat(process.env.AFK_GRACE_SEC || '60') * 1000;
 let browserStartTime = Date.now();
 let checking = false;
 let server = null;
@@ -212,6 +225,7 @@ async function blockAds(page, strict = true) {
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
       log(`[BLOCK] Blocked navigation → ${request.url()}`);
     }
+    if (host && blockedSeen.size < 40) blockedSeen.add(`${host} (${request.resourceType()})`);
     return route.abort();
   });
 
@@ -411,6 +425,29 @@ function parseAFKPage(text) {
 }
 
 // ==================== AFK ====================
+// Shows what the SERVER says on the AFK live connection (a close frame carries a code + reason)
+async function watchWebSocketFrames(page) {
+  try {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Network.enable');
+    cdp.on('Network.webSocketHandshakeResponseReceived', ({ response }) => {
+      if (response.status !== 101) log(`[AFK] 🔌 WebSocket handshake refused → HTTP ${response.status} ${response.statusText || ''}`);
+    });
+    cdp.on('Network.webSocketFrameReceived', ({ response }) => {
+      if (response.opcode === 8) {
+        const buf = Buffer.from(response.payloadData || '', 'base64');
+        const code = buf.length >= 2 ? buf.readUInt16BE(0) : null;
+        const reason = buf.length > 2 ? buf.slice(2).toString('utf8') : '';
+        if (closeLogs++ < 6 || closeLogs % 25 === 0) log(`[AFK] 🔌 Server CLOSED the connection → code ${code}${reason ? `, reason: "${redact(reason)}"` : ' (no reason given)'}  [#${closeLogs}]`);
+      } else if (response.opcode === 1) {
+        if (msgLogs++ < 6 || msgLogs % 25 === 0) log(`[AFK] 🔌 Server message: ${redact(response.payloadData)}  [#${msgLogs}]`);
+      }
+    });
+  } catch (e) {
+    log(`[AFK] (could not attach the WebSocket inspector: ${e.message})`);
+  }
+}
+
 async function startAFK() {
   log('[AFK] Starting...');
 
@@ -420,11 +457,25 @@ async function startAFK() {
 
   afkPage = await context.newPage();
   await blockAds(afkPage, true);
+  await watchWebSocketFrames(afkPage);
+
+  // What the AFK page's live connection is actually doing (query strings stripped — they can hold tokens)
+  afkPage.on('websocket', (ws) => {
+    let u = 'ws';
+    try { const x = new URL(ws.url()); u = `${x.protocol}//${x.host}${x.pathname}`; } catch (e) {}
+    if (wsLogCount++ < 3) log(`[AFK] 🔌 WebSocket opened → ${u}`);
+    ws.on('close', () => { if (wsLogCount < 6) { wsLogCount++; log(`[AFK] 🔌 WebSocket closed → ${u}`); } });
+    ws.on('socketerror', (e) => log(`[AFK] 🔌 WebSocket error → ${u}: ${String(e).slice(0, 120)}`));
+  });
+  const note = (t) => { afkConsole.push(t); if (afkConsole.length > 8) afkConsole.shift(); };
+  afkPage.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') note(m.text().slice(0, 150)); });
+  afkPage.on('pageerror', (e) => note(`pageerror: ${String(e.message).slice(0, 150)}`));
 
   const resp = await afkPage.goto(`${BASE}/afk`, {
     waitUntil: 'domcontentloaded',
     timeout: 45000
   });
+  afkLoadedAt = Date.now();
   log(`[AFK] Status: ${resp ? resp.status() : 'none'}`);
   await afkPage.waitForTimeout(7000);
 
@@ -436,6 +487,11 @@ async function startAFK() {
     return false;
   }
 
+  if (!accountLogged) {
+    accountLogged = true;
+    const head = state.text.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 14).map((l) => l.slice(0, 40));
+    log(`[AFK] Account check (is this the account you expect?): ${JSON.stringify(head)}`);
+  }
   const info = parseAFKPage(state.text);
   log(`[AFK] Connected: ${info.connected} | ${info.activeUsers || '?'} users | x${info.multiplier || '?'} | ${info.earningRate || '?'} c/min`);
   log('[AFK] ✅ Running 24/7');
@@ -443,6 +499,7 @@ async function startAFK() {
 }
 
 async function afkTick() {
+  if (!AFK_ENABLED) return;
   try {
     if (!context) return;
 
@@ -492,16 +549,25 @@ async function afkTick() {
       // Back off: reload now, then wait 2 → 5 → 10 min between forced reloads. Reloading a page every 40s can itself
       // knock another session off (if the site only allows one at a time) and just hammers the site.
       if (Date.now() < nextReloadAt) return;
+      if (Date.now() - afkLoadedAt < AFK_GRACE_MS) return; // still giving the page time to connect
       disconnectStreak++;
       const scale = parseFloat(process.env.AFK_BACKOFF_SCALE || '1');
       const waits = [0, 120, 300, 600];
       const waitSec = waits[Math.min(disconnectStreak, 3)] * scale;
       nextReloadAt = Date.now() + waitSec * 1000;
-      const reasons = state.text.split('\n').map((l) => l.trim())
-        .filter((l) => l && l.length < 140 && /(status|disconnect|another|already|multiple|duplicate|\bip\b|limit|session|error|blocked|conflict|device|network)/i.test(l))
-        .slice(0, 8);
-      log(`[AFK] ⚠ Detected Disconnected (#${disconnectStreak} in a row) → reloading${waitSec ? `, then waiting ${Math.round(waitSec)}s before the next forced reload` : ''}\n  Page says: ${JSON.stringify(reasons)}`);
+      const lines = state.text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const at = lines.findIndex((l) => /connection\s*status/i.test(l));
+      const statusArea = at >= 0 ? lines.slice(at, at + 4) : [];   // the line(s) right AFTER "Connection Status" hold the real state
+      const reasons = lines.filter((l) => l.length < 140 && /(disconnect|another|already|multiple|duplicate|\bip\b|limit|error|blocked|conflict|device|network|connecting|waiting|inactive)/i.test(l)).slice(0, 6);
+      let msg = `[AFK] ⚠ Detected Disconnected (#${disconnectStreak} in a row) → reloading${waitSec ? `, then waiting ${Math.round(waitSec)}s before the next forced reload` : ''}\n  Status area: ${JSON.stringify(statusArea)}\n  Other hints: ${JSON.stringify(reasons)}`;
+      if (disconnectStreak === 1 || disconnectStreak === 3) {
+        msg += `\n  Page text (first lines): ${JSON.stringify(lines.slice(0, 25).map((l) => l.slice(0, 70)))}`;
+        msg += `\n  Browser console: ${JSON.stringify(afkConsole)}`;
+        msg += `\n  Blocked by our filter: ${JSON.stringify([...blockedSeen].slice(0, 12))}`;
+      }
+      log(msg);
       await afkPage.goto(`${BASE}/afk`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      afkLoadedAt = Date.now();
       await afkPage.waitForTimeout(7000);
       return;
     }
@@ -1006,6 +1072,26 @@ async function checkRenewal() {
   }
 }
 
+
+// Render's free tier puts a web service to sleep (SIGTERM) after 15 min without inbound web traffic.
+// This pings our own public URL (Render sets RENDER_EXTERNAL_URL) so the service stays awake.
+// It can't WAKE a service that has already gone to sleep — for that, also add a free external monitor (e.g. UptimeRobot).
+function keepAlive() {
+  const target = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
+  if (!target) return;
+  const every = (parseFloat(process.env.KEEPALIVE_SEC || '600') || 600) * 1000;
+  const ping = () => {
+    try {
+      const u = new URL(target);
+      const req = (u.protocol === 'http:' ? http : https).get(u, (res) => res.resume());
+      req.on('error', () => {});
+      req.setTimeout(10000, () => req.destroy());
+    } catch (e) {}
+  };
+  setInterval(ping, every);
+  log(`[START] Keep-awake ping → ${target} every ${Math.round(every / 60000)} min`, { discord: false });
+}
+
 // ==================== MAIN ====================
 async function checkAll() {
   if (checking) return log('[CHECK] Previous check still running, skipping');
@@ -1026,9 +1112,11 @@ async function checkAll() {
 async function main() {
   log(`[START] 🚀 Pingless bot v19 online (renew ≤ ${RENEW_THRESHOLD_MIN}min${RENEW_DRY_RUN ? ', DRY RUN' : ''})`);
   log(`[START] Discord logging → afk-logs: ${DISCORD_AFK_URL ? 'ON' : 'off'} | renewal-log: ${DISCORD_RENEW_URL ? 'ON' : 'off'}`, { discord: false });
+  log(`[START] Config → session cookie: ${SID ? 'set' : 'MISSING'} | userId cookie: ${USER_ID ? 'set' : 'MISSING (set PINGLESS_USER_ID to THIS account\'s userId cookie)'}`);
   await initBrowser();
 
-  const ok = await startAFK();
+  if (!AFK_ENABLED) log('[AFK] AFK is switched OFF on this service (AFK_ENABLED=false) → only daily reward + renewals run here');
+  const ok = AFK_ENABLED ? await startAFK() : true;
   if (!ok) {
     log('[START] Login failed → retry in 5 min');
     setTimeout(main, 5 * 60 * 1000);
@@ -1050,6 +1138,7 @@ if (require.main === module) {
   }
   server = http.createServer((q, s) => s.end('alive'));
   server.listen(PORT, () => log(`[SERVER] listening on ${PORT}`));
+  keepAlive();
   setInterval(afkTick, (parseInt(process.env.AFK_TICK_SEC || '40', 10) || 40) * 1000);
   main();
 
