@@ -3,6 +3,7 @@ const https = require('https');
 
 const PORT = process.env.PORT || 10000;
 const SID = process.env.PINGLESS_SID;
+const SESSION = process.env.PINGLESS_SESSION || '';
 const USER_ID = process.env.PINGLESS_USER_ID || '1193579943444103198';
 const BASE = (process.env.PANEL_BASE || 'https://dash.pingless.org').replace(/\/$/, '');
 const AFK_URL = `${BASE}/account/afk`;
@@ -228,14 +229,27 @@ async function initBrowser() {
     });
   });
 
-  const cookies = [{
-    name: 'pingless.sid',
-    value: SID,
-    domain: HOST,
-    path: '/',
-    secure: BASE.startsWith('https'),
-    httpOnly: true
-  }];
+  const cookies = [
+    {
+      name: 'pingless.sid',
+      value: SID,
+      domain: HOST,
+      path: '/',
+      secure: true,
+      httpOnly: true
+    }
+  ];
+
+  if (SESSION) {
+    cookies.push({
+      name: 'pingless_session',
+      value: SESSION,
+      domain: HOST,
+      path: '/',
+      secure: true,
+      httpOnly: true
+    });
+  }
 
   if (USER_ID) {
     cookies.push({
@@ -243,11 +257,11 @@ async function initBrowser() {
       value: USER_ID,
       domain: HOST,
       path: '/',
-      secure: BASE.startsWith('https')
+      secure: true
     });
   }
 
-  await context.addCookies(cookies);
+  await context.addCookies(cookies.filter(c => c.value));
 
   browserStartTime = Date.now();
 
@@ -462,21 +476,18 @@ let lastPresenceChallenge = '';
 let lastPresenceAnsweredAt = 0;
 
 function safeEvalArithmetic(expr) {
-  // Only allow simple arithmetic: numbers and + - * / x × ÷
   const cleaned = expr
     .replace(/[x×]/gi, '*')
     .replace(/÷/g, '/')
     .replace(/\s+/g, '');
 
   if (!/^[-+]?\d+([+\-*/][-+]?\d+)*$/.test(cleaned)) {
-    return null; // not a safe expression
+    return null;
   }
 
   try {
-    // Use Function constructor instead of eval for slightly safer evaluation
     const result = Function(`"use strict"; return (${cleaned})`)();
     if (typeof result === 'number' && Number.isFinite(result)) {
-      // Return whole number if it's close to integer
       return Math.abs(result - Math.round(result)) < 1e-9
         ? Math.round(result)
         : result;
@@ -489,7 +500,6 @@ async function detectPresenceVerification(page) {
   const text = await page.locator('body').innerText().catch(() => '');
   const normalized = text.replace(/\s+/g, ' ').trim();
 
-  // Look for the question
   const questionMatch = normalized.match(
     /What is\s+([-+]?\d+(?:\s*[+*/x×÷-]\s*[-+]?\d+){1,3})\s*\?/i
   );
@@ -506,7 +516,6 @@ async function detectPresenceVerification(page) {
   const fullQuestion = questionMatch[0].slice(0, 180);
   const expression = questionMatch[1].trim();
 
-  // Avoid answering the same challenge repeatedly
   if (fullQuestion === lastPresenceChallenge && Date.now() - lastPresenceAnsweredAt < 25000) {
     return true;
   }
@@ -523,16 +532,14 @@ async function detectPresenceVerification(page) {
   log(`[AFK] 🧮 Solving Presence Verification: ${expression} = ${answer}`);
 
   try {
-    // Find the input field (placeholder "Enter whole number")
     const input = page.locator(
       'input[placeholder*="whole number" i], input[placeholder*="answer" i], input[type="number"], input[type="text"]'
     ).first();
 
     await input.waitFor({ state: 'visible', timeout: 5000 });
-    await input.fill('');               // clear first
+    await input.fill('');
     await input.type(String(answer), { delay: 40 });
 
-    // Click the Submit Answer button
     const submitBtn = page.locator(
       'button:has-text("Submit Answer"), button:has-text("Submit"), button[type="submit"]'
     ).first();
@@ -543,7 +550,6 @@ async function detectPresenceVerification(page) {
     lastPresenceAnsweredAt = Date.now();
     log(`[AFK] ✅ Presence Verification answered with ${answer}`);
 
-    // Small wait so the page can process the answer
     await page.waitForTimeout(2500);
   } catch (err) {
     log(`[AFK] ❌ Failed to submit Presence Verification answer: ${err.message}`);
@@ -677,6 +683,7 @@ async function startAFK() {
   afkLoadedAt = Date.now();
 
   log(`[AFK] Status: ${resp ? resp.status() : 'none'}`);
+  log(`[AFK] Final URL: ${afkPage.url()}`);
 
   await afkPage.waitForTimeout(7000);
 
@@ -946,7 +953,7 @@ async function main() {
   );
 
   log(
-    `[START] Config → session cookie: ${SID ? 'set' : 'MISSING'} | userId cookie: ${USER_ID ? 'set' : 'MISSING'}`
+    `[START] Config → session cookie: ${SID ? 'set' : 'MISSING'} | pingless_session: ${SESSION ? 'set' : 'MISSING'} | userId: ${USER_ID ? 'set' : 'MISSING'}`
   );
 
   await initBrowser();
