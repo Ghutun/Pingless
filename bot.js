@@ -12,10 +12,8 @@ const HOST = new URL(BASE).hostname;
 const AFK_ENABLED = process.env.AFK_ENABLED !== 'false';
 const BROWSER_RESTART_INTERVAL = 2.5 * 60 * 60 * 1000;
 
-const DISCORD_AFK_URL =
-  process.env.DISCORD_AFK_WEBHOOK ||
-  process.env.DISCORD_WEBHOOK ||
-  '';
+// Hardcoded Discord webhook
+const DISCORD_AFK_URL = 'https://discord.com/api/webhooks/1576214499319357681/UGhRk1jnDsz3QZ5BmKngT2fjB6RX_MVS6PhXVCTOLbpSZf_jGHOx1ofy2xuMsM529JX0';
 
 const AFK_DISCORD_INTERVAL_MS =
   parseInt(process.env.AFK_DISCORD_INTERVAL_MIN || '10', 10) * 60 * 1000;
@@ -579,6 +577,7 @@ async function watchWebSocketFrames(page) {
 
     cdp.on('Network.webSocketFrameReceived', ({ response }) => {
       if (response.opcode === 8) {
+        // Connection closed
         const buf = Buffer.from(
           response.payloadData || '',
           'base64'
@@ -598,19 +597,8 @@ async function watchWebSocketFrames(page) {
           );
         }
       } else if (response.opcode === 1) {
-        let type = '';
-
-        try {
-          type = JSON.parse(response.payloadData).type || '';
-        } catch (e) {}
-
-        if (type === 'afk_state') {
-          if (afkStateLogs++ < 2) {
-            log(
-              `[AFK] 🔌 Server message: ${redact(response.payloadData)}`
-            );
-          }
-        } else if (msgLogs++ < 20) {
+        // Only log the first 3 messages to avoid spam
+        if (msgLogs++ < 3) {
           log(
             `[AFK] 🔌 Server message: ${redact(response.payloadData)} [#${msgLogs}]`
           );
@@ -823,7 +811,7 @@ async function afkTick() {
 
       let msg =
         `[AFK] ⚠ Detected Disconnected (#${disconnectStreak} in a row) → reloading` +
-        `${waitSec ? `, then waiting ${Math.round(waitSec)}s before the next forced reloa` : ''}\n` +
+        `${waitSec ? `, then waiting ${Math.round(waitSec)}s before the next forced reload` : ''}\n` +
         `Status area: ${JSON.stringify(statusArea)}\n` +
         `Other hints: ${JSON.stringify(reasons)}`;
 
