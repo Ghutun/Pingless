@@ -366,7 +366,6 @@ function isLoginPage(state) {
 }
 
 function parseAFKPage(text) {
-  // Better detection based on current UI
   const isEarning =
     /\bEarning\b/i.test(text) ||
     /\bseconds?\s*[-–]?\s*next\s*payout\b/i.test(text) ||
@@ -552,7 +551,6 @@ async function watchWebSocketFrames(page) {
           );
         }
       } else if (response.opcode === 1) {
-        // Any successful message means we are connected
         lastWsStateAt = Date.now();
         lastWsConnected = true;
 
@@ -630,6 +628,7 @@ async function startAFK() {
   afkLoadedAt = Date.now();
   lastWsConnected = false;
   lastWsStateAt = 0;
+  lastSessionEarned = 0;
 
   log(`[AFK] Status: ${resp ? resp.status() : 'none'}`);
   log(`[AFK] Final URL: ${afkPage.url()}`);
@@ -665,7 +664,7 @@ async function startAFK() {
   const info = parseAFKPage(state.text);
 
   log(
-    `[AFK] Connected: ${info.connected || lastWsConnected} | ${info.activeUsers || '?'} users | x${info.multiplier || '?'} | ${info.earningRate || '?'} c/min`
+    `[AFK] Connected: ${info.connected || lastWsConnected} | ${info.activeUsers || '?'} networks | x${info.multiplier || '?'} | ${info.earningRate || '?'} c/min`
   );
 
   log('[AFK] ✅ Running 24/7');
@@ -730,20 +729,19 @@ async function afkTick() {
     const state = await getPageState(afkPage);
     const info = parseAFKPage(state.text);
 
-    // Smart connected check: use page text OR recent WebSocket activity
+    // Smart connected check
     const reallyConnected =
       info.connected ||
       (lastWsConnected && Date.now() - lastWsStateAt < 90 * 1000);
 
     if (!reallyConnected) {
-      // Extra protection against false disconnects
       if (Date.now() - afkLoadedAt < AFK_GRACE_MS) return;
       if (Date.now() < nextReloadAt) return;
 
       disconnectStreak++;
 
       const scale = parseFloat(process.env.AFK_BACKOFF_SCALE || '1');
-      const waits = [0, 180, 300, 600, 1200]; // more patient
+      const waits = [0, 180, 300, 600, 1200];
       const waitSec = waits[Math.min(disconnectStreak, 4)] * scale;
 
       nextReloadAt = Date.now() + waitSec * 1000;
@@ -762,16 +760,16 @@ async function afkTick() {
       return;
     }
 
-    // Reset streak if connected
     if (disconnectStreak > 0) {
       log(`[AFK] ✅ Reconnected after ${disconnectStreak} disconnect(s)`);
       disconnectStreak = 0;
       nextReloadAt = 0;
     }
 
+    // ===== Better earning detection =====
     let earnedThisRound = 0;
 
-    if (info.sessionEarned > lastSessionEarned) {
+    if (info.sessionEarned > lastSessionEarned + 0.01) {
       earnedThisRound = +(info.sessionEarned - lastSessionEarned).toFixed(2);
     }
 
@@ -785,8 +783,11 @@ async function afkTick() {
     if (info.nextRewardSec !== null) status += ` | Next: ${info.nextRewardSec}s`;
     status += ` | Session: +${info.sessionEarned.toFixed(2)}`;
 
+    // Special log when credits are actually earned
     if (earnedThisRound > 0) {
-      status += ` | +${earnedThisRound}`;
+      log(
+        `[AFK] 💰 Earned +${earnedThisRound} credits | Session: ${info.sessionEarned.toFixed(2)} | x${info.multiplier || '?'} | ${info.earningRate || '?'} c/min`
+      );
     }
 
     const toDiscord = Date.now() - lastAfkDiscord >= AFK_DISCORD_INTERVAL_MS;
