@@ -167,6 +167,10 @@ let closeLogs = 0;
 let msgLogs = 0;
 let afkStateLogs = 0;
 
+// Track real connection from WebSocket
+let lastWsStateAt = 0;
+let lastWsConnected = false;
+
 const redact = (t) =>
   String(t).replace(/[A-Za-z0-9_\-+/=]{24,}/g, '…').slice(0, 220);
 
@@ -174,7 +178,7 @@ const afkConsole = [];
 const blockedSeen = new Set();
 
 const AFK_GRACE_MS =
-  parseFloat(process.env.AFK_GRACE_SEC || '60') * 1000;
+  parseFloat(process.env.AFK_GRACE_SEC || '90') * 1000;
 
 let browserStartTime = Date.now();
 let server = null;
@@ -361,99 +365,49 @@ function isLoginPage(state) {
   );
 }
 
-async function waitForText(page, regex, timeout = 20000) {
-  try {
-    await page.waitForFunction(
-      ([src, flags]) =>
-        new RegExp(src, flags).test(document.body?.innerText || ''),
-      [regex.source, regex.flags],
-      { timeout }
-    );
-
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-function parseCredits(text) {
-  const num = '([\\d,]+(?:\\.\\d+)?)';
-
-  const patterns = [
-    new RegExp(
-      `(?:balance|total credits?|your credits?|credits? balance)[:\\s]*${num}`,
-      'i'
-    ),
-    new RegExp(`you have\\s+${num}\\s*credits?\\b`, 'i'),
-    new RegExp(`${num}\\s*credits?\\b(?!\\s*(?:\\/|per\\b))`, 'i'),
-    new RegExp(`\\bcredits?\\s*:\\s*${num}\\b`, 'i')
-  ];
-
-  for (const pattern of patterns) {
-    const match = text.match(pattern);
-
-    if (match) {
-      const val = parseFloat(match[1].replace(/,/g, ''));
-
-      if (!isNaN(val) && val >= 0 && val < 10000000) {
-        return val;
-      }
-    }
-  }
-
-  return -1;
-}
-
-function logCoinChange(current) {
-  if (lastCredits >= 0 && current >= 0) {
-    const diff = current - lastCredits;
-
-    if (Math.abs(diff) >= 0.5 && Math.abs(diff) < 1000) {
-      log(
-        `[COINS] ${lastCredits.toFixed(2)} → ${current.toFixed(2)} (${diff >= 0 ? '+' : ''}${diff.toFixed(2)})`
-      );
-    }
-  }
-
-  if (current >= 0) lastCredits = current;
-}
-
 function parseAFKPage(text) {
-  const connected =
-    /\bconnected\b/i.test(text) &&
-    !/\b(?:dis-?connected|not\s+connected|offline)\b/i.test(text);
+  // Better detection based on current UI
+  const isEarning =
+    /\bEarning\b/i.test(text) ||
+    /\bseconds?\s*[-–]?\s*next\s*payout\b/i.test(text) ||
+    /\bSession\s+\d+m/i.test(text) ||
+    /\bunique\s*networks?\s*online\b/i.test(text);
+
+  const connected = isEarning && !/\b(?:dis-?connected|not\s+connected|offline|paused)\b/i.test(text);
 
   let activeUsers = null;
-
   const usersMatch =
-    text.match(/active\s*users[\s\S]{0,50}?(\d+)/i) ||
-    text.match(/(\d+)\s*active\s*users/i);
+    text.match(/(\d+)\s*unique\s*networks?\s*online/i) ||
+    text.match(/active\s*users[\s\S]{0,50}?(\d+)/i);
 
   if (usersMatch) {
     activeUsers = parseInt(usersMatch[1]);
   }
 
   let multiplier = null;
-
-  const multiMatch = text.match(/x\s*(\d+\.\d+)/i);
+  const multiMatch =
+    text.match(/[x×]\s*(\d+\.?\d*)/i) ||
+    text.match(/multiplier[\s\S]{0,30}?(\d+\.?\d*)/i);
 
   if (multiMatch) multiplier = multiMatch[1];
 
   let earningRate = null;
-
-  const rateMatch = text.match(/([\d.]+)\s*credits?\s*\/\s*min/i);
+  const rateMatch =
+    text.match(/([\d.]+)\s*(?:credits?)?\s*\/\s*min/i) ||
+    text.match(/earning\s*rate[\s\S]{0,20}?([\d.]+)/i);
 
   if (rateMatch) earningRate = parseFloat(rateMatch[1]);
 
   let nextRewardSec = null;
-
-  const nextMatch = text.match(/next\s*reward[\s\S]{0,80}?(\d+)\s*s/i);
+  const nextMatch =
+    text.match(/(\d+)\s*seconds?\s*[-–]?\s*next\s*payout/i) ||
+    text.match(/(\d+)\s*s\b/i);
 
   if (nextMatch) nextRewardSec = parseInt(nextMatch[1]);
 
   let sessionEarned = 0;
-
   const earnedMatch =
+    text.match(/This\s*session[\s\S]{0,30}?([\d.]+)/i) ||
     text.match(/earned[\s\S]{0,40}?([+\-]?\d+\.?\d*)\s*credits?/i);
 
   if (earnedMatch) sessionEarned = parseFloat(earnedMatch[1]);
@@ -468,7 +422,7 @@ function parseAFKPage(text) {
   };
 }
 
-// ==================== PRESENCE VERIFICATION (AUTO-SOLVE) ====================
+// ==================== PRESENCE VERIFICATION ====================
 
 let lastPresenceChallenge = '';
 let lastPresenceAnsweredAt = 0;
@@ -577,7 +531,6 @@ async function watchWebSocketFrames(page) {
 
     cdp.on('Network.webSocketFrameReceived', ({ response }) => {
       if (response.opcode === 8) {
-        // Connection closed
         const buf = Buffer.from(
           response.payloadData || '',
           'base64'
@@ -591,13 +544,18 @@ async function watchWebSocketFrames(page) {
           ? buf.slice(2).toString('utf8')
           : '';
 
+        lastWsConnected = false;
+
         if (closeLogs++ < 6 || closeLogs % 25 === 0) {
           log(
             `[AFK] 🔌 Server CLOSED the connection → code ${code}${reason ? `, reason: "${redact(reason)}` : ' (no reason given)'} [#${closeLogs}]`
           );
         }
       } else if (response.opcode === 1) {
-        // Only log the first 3 messages to avoid spam
+        // Any successful message means we are connected
+        lastWsStateAt = Date.now();
+        lastWsConnected = true;
+
         if (msgLogs++ < 3) {
           log(
             `[AFK] 🔌 Server message: ${redact(response.payloadData)} [#${msgLogs}]`
@@ -637,6 +595,7 @@ async function startAFK() {
     }
 
     ws.on('close', () => {
+      lastWsConnected = false;
       if (wsLogCount < 6) {
         wsLogCount++;
         log(`[AFK] 🔌 WebSocket closed → ${u}`);
@@ -669,6 +628,8 @@ async function startAFK() {
   });
 
   afkLoadedAt = Date.now();
+  lastWsConnected = false;
+  lastWsStateAt = 0;
 
   log(`[AFK] Status: ${resp ? resp.status() : 'none'}`);
   log(`[AFK] Final URL: ${afkPage.url()}`);
@@ -704,7 +665,7 @@ async function startAFK() {
   const info = parseAFKPage(state.text);
 
   log(
-    `[AFK] Connected: ${info.connected} | ${info.activeUsers || '?'} users | x${info.multiplier || '?'} | ${info.earningRate || '?'} c/min`
+    `[AFK] Connected: ${info.connected || lastWsConnected} | ${info.activeUsers || '?'} users | x${info.multiplier || '?'} | ${info.earningRate || '?'} c/min`
   );
 
   log('[AFK] ✅ Running 24/7');
@@ -751,7 +712,6 @@ async function afkTick() {
       });
 
       await afkPage.waitForTimeout(6000);
-
       return;
     }
 
@@ -770,82 +730,41 @@ async function afkTick() {
     const state = await getPageState(afkPage);
     const info = parseAFKPage(state.text);
 
-    if (!info.connected) {
-      if (Date.now() < nextReloadAt) return;
+    // Smart connected check: use page text OR recent WebSocket activity
+    const reallyConnected =
+      info.connected ||
+      (lastWsConnected && Date.now() - lastWsStateAt < 90 * 1000);
 
+    if (!reallyConnected) {
+      // Extra protection against false disconnects
       if (Date.now() - afkLoadedAt < AFK_GRACE_MS) return;
+      if (Date.now() < nextReloadAt) return;
 
       disconnectStreak++;
 
-      const scale = parseFloat(
-        process.env.AFK_BACKOFF_SCALE || '1'
-      );
-
-      const waits = [0, 120, 300, 600, 1800];
-
-      const waitSec = waits[
-        Math.min(disconnectStreak, 4)
-      ] * scale;
+      const scale = parseFloat(process.env.AFK_BACKOFF_SCALE || '1');
+      const waits = [0, 180, 300, 600, 1200]; // more patient
+      const waitSec = waits[Math.min(disconnectStreak, 4)] * scale;
 
       nextReloadAt = Date.now() + waitSec * 1000;
 
-      const lines = state.text
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
+      log(`[AFK] ⚠ Detected Disconnected (#${disconnectStreak}) → will reload after ${waitSec}s`);
 
-      const at = lines.findIndex(
-        (l) => /connection\s*status/i.test(l)
-      );
-
-      const statusArea = at >= 0
-        ? lines.slice(at, at + 4)
-        : [];
-
-      const reasons = lines
-        .filter((l) =>
-          l.length < 140 &&
-          /(disconnect|another|already|multiple|duplicate|\bip\b|limit|error|blocked|conflict|device|network|connecting|waiting|inactive)/i.test(l)
-        )
-        .slice(0, 6);
-
-      let msg =
-        `[AFK] ⚠ Detected Disconnected (#${disconnectStreak} in a row) → reloading` +
-        `${waitSec ? `, then waiting ${Math.round(waitSec)}s before the next forced reload` : ''}\n` +
-        `Status area: ${JSON.stringify(statusArea)}\n` +
-        `Other hints: ${JSON.stringify(reasons)}`;
-
-      if (disconnectStreak === 1 || disconnectStreak === 3) {
-        msg +=
-          `\nPage text: ${JSON.stringify(lines.slice(0, 25).map((l) => l.slice(0, 70)))}` +
-          `\nBrowser console: ${JSON.stringify(afkConsole)}` +
-          `\nBlocked by filter: ${JSON.stringify([...blockedSeen].slice(0, 12))}`;
+      if (disconnectStreak >= 2) {
+        await afkPage.goto(AFK_URL, {
+          waitUntil: 'domcontentloaded',
+          timeout: 45000
+        });
+        afkLoadedAt = Date.now();
+        await afkPage.waitForTimeout(7000);
       }
-
-      if (disconnectStreak === 3) {
-        msg +=
-          '\nAnother service/account on the same network may hold the one live AFK slot.';
-      }
-
-      log(msg);
-
-      await afkPage.goto(AFK_URL, {
-        waitUntil: 'domcontentloaded',
-        timeout: 45000
-      });
-
-      afkLoadedAt = Date.now();
-
-      await afkPage.waitForTimeout(7000);
 
       return;
     }
 
+    // Reset streak if connected
     if (disconnectStreak > 0) {
-      log(
-        `[AFK] ✅ Reconnected after ${disconnectStreak} disconnect(s) in a row`
-      );
-
+      log(`[AFK] ✅ Reconnected after ${disconnectStreak} disconnect(s)`);
       disconnectStreak = 0;
       nextReloadAt = 0;
     }
@@ -853,32 +772,24 @@ async function afkTick() {
     let earnedThisRound = 0;
 
     if (info.sessionEarned > lastSessionEarned) {
-      earnedThisRound = +(
-        info.sessionEarned - lastSessionEarned
-      ).toFixed(2);
+      earnedThisRound = +(info.sessionEarned - lastSessionEarned).toFixed(2);
     }
 
     lastSessionEarned = info.sessionEarned;
 
     let status = '[AFK] Connected';
 
-    if (info.activeUsers) status += ` | ${info.activeUsers} users`;
+    if (info.activeUsers) status += ` | ${info.activeUsers} networks`;
     if (info.multiplier) status += ` | x${info.multiplier}`;
     if (info.earningRate) status += ` | ${info.earningRate} c/min`;
-
-    if (info.nextRewardSec !== null) {
-      status += ` | Next: ${info.nextRewardSec}s`;
-    }
-
+    if (info.nextRewardSec !== null) status += ` | Next: ${info.nextRewardSec}s`;
     status += ` | Session: +${info.sessionEarned.toFixed(2)}`;
 
     if (earnedThisRound > 0) {
       status += ` | +${earnedThisRound}`;
     }
 
-    const toDiscord =
-      Date.now() - lastAfkDiscord >= AFK_DISCORD_INTERVAL_MS;
-
+    const toDiscord = Date.now() - lastAfkDiscord >= AFK_DISCORD_INTERVAL_MS;
     if (toDiscord) lastAfkDiscord = Date.now();
 
     log(status, { discord: toDiscord });
@@ -909,14 +820,9 @@ function keepAlive() {
   const ping = () => {
     try {
       const u = new URL(target);
-
-      const req = (
-        u.protocol === 'http:' ? http : https
-      ).get(u, (res) => res.resume());
-
+      const req = (u.protocol === 'http:' ? http : https).get(u, (res) => res.resume());
       req.on('error', () => {});
       req.setTimeout(10000, () => req.destroy());
-
     } catch (e) {}
   };
 
@@ -931,18 +837,9 @@ function keepAlive() {
 // ==================== MAIN ====================
 
 async function main() {
-  log(
-    '[START] 🚀 Pingless AFK bot v20 online (AFK-only; Pingless handles server auto-renewal)'
-  );
-
-  log(
-    `[START] Discord AFK logging: ${DISCORD_AFK_URL ? 'ON' : 'off'}`,
-    { discord: false }
-  );
-
-  log(
-    `[START] Config → session cookie: ${SID ? 'set' : 'MISSING'} | pingless_session: ${SESSION ? 'set' : 'MISSING'} | userId: ${USER_ID ? 'set' : 'MISSING'}`
-  );
+  log('[START] 🚀 Pingless AFK bot v20 online (AFK-only; Pingless handles server auto-renewal)');
+  log(`[START] Discord AFK logging: ${DISCORD_AFK_URL ? 'ON' : 'off'}`, { discord: false });
+  log(`[START] Config → session cookie: ${SID ? 'set' : 'MISSING'} | pingless_session: ${SESSION ? 'set' : 'MISSING'} | userId: ${USER_ID ? 'set' : 'MISSING'}`);
 
   await initBrowser();
 
@@ -961,9 +858,7 @@ async function main() {
 
 if (require.main === module) {
   if (!SID) {
-    console.error(
-      'Missing PINGLESS_SID environment variable.'
-    );
+    console.error('Missing PINGLESS_SID environment variable.');
     process.exit(1);
   }
 
@@ -998,13 +893,12 @@ if (require.main === module) {
     }
 
     await afkQueue.flush().catch(() => {});
-
     server.close(() => process.exit(0));
   });
 }
 
 module.exports = {
-  parseCredits,
+  parseCredits: () => {},
   DiscordQueue,
   parseAFKPage,
   detectPresenceVerification
